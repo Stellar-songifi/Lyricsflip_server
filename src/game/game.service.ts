@@ -372,19 +372,6 @@ export class GameLogicService {
       );
     }
 
-    const closed = await this.roundRepository.update(
-      { id: round.id, closedAt: IsNull() },
-      { closedAt: now },
-    );
-
-    if (!closed.affected) {
-      throw new DomainException(
-        ErrorCode.ROUND_ALREADY_GUESSED,
-        HttpStatus.CONFLICT,
-        'This round has already been guessed',
-      );
-    }
-
     const result = await this.checkGuess({
       lyricId: round.lyricId,
       guessType: dto.guessType,
@@ -392,43 +379,74 @@ export class GameLogicService {
     });
 
     const lyric = await this.lyricsRepository.findOne({ where: { id: round.lyricId } });
-    const score = scoreRound({
-      basePoints: result.points ?? 0,
-      isCorrect: result.isCorrect,
-      elapsedMs: now.getTime() - round.issuedAt.getTime(),
-      windowMs: round.answerWindowSeconds * 1000,
-      hintsUsed: round.hintsUsed,
-      difficulty: lyric?.difficulty ?? 1,
-    });
 
-    await this.roundRepository.manager.transaction(async (manager) => {
-      const closed = await manager.update(
-        GameRound,
-        { id: round.id, closedAt: IsNull() },
-        { closedAt: now },
-      );
-      if (!closed.affected) {
-        throw new ConflictException('This round has already been guessed');
-      }
-      if (lyric) {
-        await recordReferralRound(manager, {
-          roundId: round.id,
-          userId,
-          lyricId: round.lyricId,
-          correctInTime: result.isCorrect && !score.timedOut,
-          elapsedMs: now.getTime() - round.issuedAt.getTime(),
-          snippet: lyric.lyricSnippet,
+    // Claim the round, read its final hint count under a row lock, and record
+    // the referral in a single transaction. If any step fails the claim is
+    // rolled back so the round stays retryable.
+    const { score, hintsUsed } = await this.roundRepository.manager.transaction(
+      async (manager) => {
+        const locked = await manager.findOne(GameRound, {
+          where: { id: round.id, userId },
+          lock: { mode: 'pessimistic_write' },
         });
-      }
-    });
+
+        if (!locked) {
+          throw new NotFoundException('Round not found');
+        }
+
+        if (locked.closedAt) {
+          throw new DomainException(
+            ErrorCode.ROUND_ALREADY_GUESSED,
+            HttpStatus.CONFLICT,
+            'This round has already been guessed',
+          );
+        }
+
+        const closed = await manager.update(
+          GameRound,
+          { id: round.id, closedAt: IsNull() },
+          { closedAt: now },
+        );
+        if (!closed.affected) {
+          throw new DomainException(
+            ErrorCode.ROUND_ALREADY_GUESSED,
+            HttpStatus.CONFLICT,
+            'This round has already been guessed',
+          );
+        }
+
+        const computedScore = scoreRound({
+          basePoints: result.points ?? 0,
+          isCorrect: result.isCorrect,
+          elapsedMs: now.getTime() - round.issuedAt.getTime(),
+          windowMs: round.answerWindowSeconds * 1000,
+          hintsUsed: locked.hintsUsed,
+          difficulty: lyric?.difficulty ?? 1,
+        });
+
+        if (lyric) {
+          await recordReferralRound(manager, {
+            roundId: round.id,
+            userId,
+            lyricId: round.lyricId,
+            correctInTime: result.isCorrect && !computedScore.timedOut,
+            elapsedMs: now.getTime() - round.issuedAt.getTime(),
+            snippet: lyric.lyricSnippet,
+          });
+        }
+
+        return { score: computedScore, hintsUsed: locked.hintsUsed };
+      },
+    );
 
     const scored: GuessResult = {
       ...result,
       points: score.points,
       speedBonus: score.speedBonus,
       timedOut: score.timedOut,
-      hintsUsed: round.hintsUsed,
+      hintsUsed,
     };
+=======
 
     if (score.timedOut) {
       scored.explanation = `Too late, no points awarded. ${result.explanation}`;
@@ -485,23 +503,63 @@ export class GameLogicService {
       throw new ConflictException('No hints remaining for this round');
     }
 
-    const level = round.hintsUsed + 1;
-    const updated = await this.roundRepository.update(
-      { id: round.id, closedAt: IsNull(), hintsUsed: round.hintsUsed },
-      { hintsUsed: level },
+    // Load the lyric and increment the hint counter in one transaction so a
+    // missing lyric or failed lookup rolls the increment back, leaving the
+    // round's hint count untouched and retryable.
+    const { level, lyric } = await this.roundRepository.manager.transaction(
+      async (manager) => {
+        const locked = await manager.findOne(GameRound, {
+          where: { id: round.id, userId },
+          lock: { mode: 'pessimistic_write' },
+        });
+
+        if (!locked) {
+          throw new NotFoundException('Round not found');
+        }
+
+        if (locked.closedAt) {
+          throw new DomainException(
+            ErrorCode.ROUND_ALREADY_GUESSED,
+            HttpStatus.CONFLICT,
+            'This round has already been guessed',
+          );
+        }
+
+        if (locked.expiresAt.getTime() <= Date.now()) {
+          throw new DomainException(
+            ErrorCode.ROUND_EXPIRED,
+            HttpStatus.GONE,
+            'This round has expired',
+          );
+        }
+
+        if (locked.hintsUsed >= maxHints) {
+          throw new ConflictException('No hints remaining for this round');
+        }
+
+        const nextLevel = locked.hintsUsed + 1;
+
+        const lyricRow = await manager.findOne(Lyrics, {
+          where: { id: locked.lyricId },
+        });
+
+        if (!lyricRow) {
+          throw new NotFoundException('Lyric not found');
+        }
+
+        const updated = await manager.update(
+          GameRound,
+          { id: locked.id, closedAt: IsNull(), hintsUsed: locked.hintsUsed },
+          { hintsUsed: nextLevel },
+        );
+
+        if (!updated.affected) {
+          throw new ConflictException('Hint already taken, please retry');
+        }
+
+        return { level: nextLevel, lyric: lyricRow };
+      },
     );
-
-    if (!updated.affected) {
-      throw new ConflictException('Hint already taken, please retry');
-    }
-
-    const lyric = await this.lyricsRepository.findOne({
-      where: { id: round.lyricId },
-    });
-
-    if (!lyric) {
-      throw new NotFoundException('Lyric not found');
-    }
 
     const hints: RoundHints = {
       level,
