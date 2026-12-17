@@ -38,7 +38,53 @@ import { AppThrottlerGuard } from './common/throttler/app-throttler.guard';
 import { defaultThrottle } from './common/throttler/throttle.config';
 import { buildDataSourceOptions } from './config/database.config';
 import { I18nModule, AcceptLanguageResolver, QueryResolver, HeaderResolver } from 'nestjs-i18n';
+import * as fs from 'fs';
 import * as path from 'path';
+
+/**
+ * Resolve the localization catalogue directory for both the ts-node/dev
+ * layout (src/i18n) and the compiled layout (dist/i18n). Returns null when no
+ * catalogue directory exists so the app can still boot on a clean install
+ * instead of failing with a missing-catalogue error.
+ */
+function resolveI18nPath(): string | null {
+  const candidates = [
+    path.join(__dirname, 'i18n'),
+    path.join(process.cwd(), 'dist', 'i18n'),
+    path.join(process.cwd(), 'src', 'i18n'),
+  ];
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return candidate;
+      }
+    } catch {
+      // Ignore unreadable paths and try the next candidate.
+    }
+  }
+
+  return null;
+}
+
+const i18nPath = resolveI18nPath();
+const i18nImports = i18nPath
+  ? [
+      I18nModule.forRoot({
+        fallbackLanguage: 'en',
+        loaderOptions: {
+          path: i18nPath,
+          watch: false,
+        },
+        resolvers: [
+          new QueryResolver(['locale']),
+          new HeaderResolver(['x-locale']),
+          AcceptLanguageResolver,
+        ],
+      }),
+    ]
+  : [];
+=======
 
 @Module({
   imports: [
@@ -54,20 +100,9 @@ import * as path from 'path';
     // Localize server messages (#543). Catalogues live in src/i18n/<lang>/*.json
     // and are keyed by the error codes from R3-107. Locale is resolved from
     // the `locale` query param, then the `Accept-Language` header, falling
-    // back to English.
-    I18nModule.forRoot({
-      fallbackLanguage: 'en',
-      loaderOptions: {
-        path: path.join(__dirname, '/i18n/'),
-        watch: true,
-      },
-      resolvers: [
-        new QueryResolver(['locale']),
-        new HeaderResolver(['x-locale']),
-        AcceptLanguageResolver,
-      ],
-    }),
-    ThrottlerModule.forRoot([defaultThrottle()]),
+    // back to English. Registration is deferred when no catalogue directory is
+    // present so a clean install can still boot.
+    ...i18nImports,
     ThrottlerModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
