@@ -99,4 +99,74 @@ describe('Solo play (e2e, real Postgres)', () => {
     const entries = Array.isArray(res.body) ? res.body : res.body.entries ?? res.body.data;
     expect(Array.isArray(entries)).toBe(true);
   });
+
+  describe('stored aliases', () => {
+    const canonicalTitle = 'Canonical Alias Title';
+    const titleAlias = 'Alternate Alias Title';
+    const artistName = 'Alias Artist';
+    const artistOnlyAlias = 'Artist Only Alias';
+    const lyricText = 'Unique alias lyric line for scoring checks';
+
+    let lyricId: string;
+
+    beforeAll(async () => {
+      const inserted = await dataSource.query(
+        `INSERT INTO lyrics (title, artist, text, title_aliases, artist_aliases)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id`,
+        [
+          canonicalTitle,
+          artistName,
+          lyricText,
+          JSON.stringify([titleAlias]),
+          JSON.stringify([artistOnlyAlias]),
+        ],
+      );
+      lyricId = inserted[0].id;
+    });
+
+    const startRound = async () => {
+      const lyric = await request(app.getHttpServer())
+        .get('/game/lyric')
+        .set(auth())
+        .expect(200);
+
+      const roundId = lyric.body.roundId ?? lyric.body.round_id ?? lyric.body.id;
+      return { lyric, roundId };
+    };
+
+    const submitGuess = async (roundId: string, guess: string) => {
+      const res = await request(app.getHttpServer())
+        .post('/game/guess')
+        .set(auth())
+        .send({ roundId, guess })
+        .expect(201);
+      return res.body;
+    };
+
+    it('scores a title alias the same base points as the canonical title', async () => {
+      const canonicalRound = await startRound();
+      const canonicalResult = await submitGuess(
+        canonicalRound.roundId,
+        canonicalTitle,
+      );
+
+      const aliasRound = await startRound();
+      const aliasResult = await submitGuess(aliasRound.roundId, titleAlias);
+
+      expect(aliasResult.correct ?? aliasResult.isCorrect).toBe(true);
+      expect(aliasResult.points ?? aliasResult.basePoints).toBe(
+        canonicalResult.points ?? canonicalResult.basePoints,
+      );
+    });
+
+    it('does not award title points for an artist-only alias', async () => {
+      const round = await startRound();
+      const result = await submitGuess(round.roundId, artistOnlyAlias);
+
+      const titlePoints =
+        result.titlePoints ?? result.breakdown?.title ?? result.points ?? 0;
+      expect(Number(titlePoints)).toBe(0);
+    });
+  });
 });

@@ -38,6 +38,15 @@ export class GameRound {
   @Column({ type: 'int', default: 20 })
   answerWindowSeconds: number;
 
+  /**
+   * Difficulty level in effect when the round was issued. Frozen at issuance so
+   * calibration changes during the answer window cannot alter the reward for
+   * an identical answer. Nullable for rows created before this column existed;
+   * readers fall back to the current difficulty for those.
+   */
+  @Column({ type: 'int', nullable: true })
+  issuedDifficulty: number | null;
+
   /** Hints revealed so far; each one lowers the points this round can score. */
   @Column({ type: 'int', default: 0 })
   hintsUsed: number;
