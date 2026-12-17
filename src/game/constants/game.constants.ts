@@ -33,6 +33,11 @@ export const GAME_CONSTANTS = {
     PARTIAL_MATCH: 50,
     STREAK_BONUS: 25,
     /**
+     * Number of consecutive correct guesses after which the streak bonus
+     * stops growing. Extra hits past this cap leave the bonus unchanged.
+     */
+    MAX_STREAK_BONUS_STEPS: 5,
+    /**
      * Largest speed bonus, awarded for an instant correct exact guess. It
      * decreases linearly to zero as the answer window closes, so the most a
      * round can score is CORRECT_GUESS + MAX_SPEED_BONUS (150) with no hints.
