@@ -5,6 +5,32 @@ export class AuditLogsAppendOnlyTrigger1794000000005
   implements MigrationInterface
 {
   name = 'AuditLogsAppendOnlyTrigger1794000000005';
+
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(`
+      CREATE OR REPLACE FUNCTION audit_logs_block_mutation() RETURNS trigger AS $$
+      BEGIN
+        RAISE EXCEPTION 'audit_logs is append-only';
+      END;
+      $$ LANGUAGE plpgsql
+    `);
+    await queryRunner.query(`
+      CREATE TRIGGER audit_logs_append_only
+      BEFORE UPDATE OR DELETE ON "audit_logs"
+      FOR EACH ROW EXECUTE FUNCTION audit_logs_block_mutation()
+    `);
+  }
+
+  public async down(queryRunner: QueryRunner): Promise<void> {
+    await queryRunner.query(
+      `DROP TRIGGER IF EXISTS audit_logs_append_only ON "audit_logs"`,
+    );
+    await queryRunner.query(
+      `DROP FUNCTION IF EXISTS audit_logs_block_mutation()`,
+    );
+  }
+}
+
 /**
  * One-off scrub of plaintext password-like fields from existing audit_logs rows.
  *
@@ -14,7 +40,7 @@ export class AuditLogsAppendOnlyTrigger1794000000005
  * `{ currentPassword, newPassword }` (POST /auth/change-password) were therefore
  * persisted in plaintext in the append-only `audit_logs` table.
  *
- * The `audit_logs_append_only` trigger (see migration 1794000000001) blocks all
+ * The `audit_logs_append_only` trigger (see migration 1794000000005) blocks all
  * UPDATE/DELETE on `audit_logs`. This migration performs a documented, one-off
  * bypass: it drops the trigger, scrubs the offending keys from `payload`, and
  * recreates the trigger. The bypass is scoped to this migration only; the
@@ -145,6 +171,9 @@ export class ScrubAuditLogPasswords1794000000002
         END;
         $$ LANGUAGE plpgsql
       `);
+      await queryRunner.query(
+        `DROP TRIGGER IF EXISTS audit_logs_append_only ON "audit_logs"`,
+      );
       await queryRunner.query(`
         CREATE TRIGGER audit_logs_append_only
         BEFORE UPDATE OR DELETE ON "audit_logs"

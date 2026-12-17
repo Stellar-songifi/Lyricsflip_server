@@ -162,39 +162,144 @@ describe('NotificationsController', () => {
   });
 
   describe('module registration', () => {
-    const hasDevController = async (nodeEnv: string) => {
+    const loadModuleMetadata = async (nodeEnv: string) => {
       const previous = runtimeEnv().NODE_ENV;
       runtimeEnv().NODE_ENV = nodeEnv;
       try {
-        let hasController = false;
+        let metadata: {
+          controllers: unknown[];
+          providers: unknown[];
+          imports: unknown[];
+        } = { controllers: [], providers: [], imports: [] };
         await jest.isolateModulesAsync(async () => {
           const { ConfigModule } = await import('@nestjs/config');
           const { NotificationsModule } = await import(
             './notifications.module'
           );
           await ConfigModule.forRoot({ ignoreEnvFile: true });
-          const imports = Reflect.getMetadata(
-            'imports',
-            NotificationsModule,
-          ) as Array<unknown>;
-          const conditional = await (imports.find(
-            (entry) => entry instanceof Promise,
-          ) as Promise<{ imports: unknown[] }>);
-          hasController = conditional.imports.length > 0;
+          const imports = (Reflect.getMetadata('imports', NotificationsModule) ??
+            []) as Array<unknown>;
+          const resolvedImports: unknown[] = [];
+          for (const entry of imports) {
+            resolvedImports.push(
+              entry instanceof Promise ? await entry : entry,
+            );
+          }
+          const controllers = [
+            ...((Reflect.getMetadata('controllers', NotificationsModule) ??
+              []) as unknown[]),
+          ];
+          for (const entry of resolvedImports) {
+            if (entry && typeof entry === 'object' && 'controllers' in entry) {
+              controllers.push(
+                ...(((entry as { controllers?: unknown[] }).controllers) ?? []),
+              );
+            }
+          }
+          metadata = {
+            controllers,
+            providers: (Reflect.getMetadata('providers', NotificationsModule) ??
+              []) as unknown[],
+            imports: resolvedImports,
+          };
         });
-        return hasController;
+        return metadata;
       } finally {
         if (previous === undefined) delete runtimeEnv().NODE_ENV;
         else runtimeEnv().NODE_ENV = previous;
       }
     };
 
+    const routeSnapshot = (controllers: unknown[]) =>
+      controllers
+        .map((controller) => (controller as { name?: string }).name)
+        .sort();
+
     it('does not register the mock endpoints in production', async () => {
-      await expect(hasDevController('production')).resolves.toBe(false);
+      const metadata = await loadModuleMetadata('production');
+      expect(routeSnapshot(metadata.controllers)).not.toContain(
+        'NotificationsDevController',
+      );
     });
 
     it('registers the mock endpoints outside production', async () => {
-      await expect(hasDevController('development')).resolves.toBe(true);
+      const metadata = await loadModuleMetadata('development');
+      expect(routeSnapshot(metadata.controllers)).toContain(
+        'NotificationsDevController',
+      );
+    });
+
+    it('registers the dev controller only once', async () => {
+      const metadata = await loadModuleMetadata('development');
+      const devControllers = metadata.controllers.filter(
+        (controller) =>
+          (controller as { name?: string }).name === 'NotificationsDevController',
+      );
+      expect(devControllers).toHaveLength(1);
+    });
+
+    it('production and development routes differ only by the dev controller', async () => {
+      const production = await loadModuleMetadata('production');
+      const development = await loadModuleMetadata('development');
+
+      const productionRoutes = routeSnapshot(production.controllers);
+      const developmentRoutes = routeSnapshot(development.controllers);
+
+      expect(
+        developmentRoutes.filter((name) => name !== 'NotificationsDevController'),
+      ).toEqual(productionRoutes);
+      expect(
+        developmentRoutes.filter((name) => name === 'NotificationsDevController'),
+      ).toHaveLength(1);
+    });
+
+    it('resolves a single NotificationsService', async () => {
+      const previous = runtimeEnv().NODE_ENV;
+      runtimeEnv().NODE_ENV = 'development';
+      try {
+        await jest.isolateModulesAsync(async () => {
+          const { ConfigModule } = await import('@nestjs/config');
+          const { NotificationsModule } = await import(
+            './notifications.module'
+          );
+          await ConfigModule.forRoot({ ignoreEnvFile: true });
+
+          const imports = (Reflect.getMetadata('imports', NotificationsModule) ??
+            []) as Array<unknown>;
+          const resolvedImports: unknown[] = [];
+          for (const entry of imports) {
+            resolvedImports.push(
+              entry instanceof Promise ? await entry : entry,
+            );
+          }
+
+          const providers = [
+            ...((Reflect.getMetadata('providers', NotificationsModule) ??
+              []) as unknown[]),
+          ];
+          for (const entry of resolvedImports) {
+            if (entry && typeof entry === 'object' && 'providers' in entry) {
+              providers.push(
+                ...(((entry as { providers?: unknown[] }).providers) ?? []),
+              );
+            }
+          }
+
+          const serviceProviders = providers.filter(
+            (provider) =>
+              provider === NotificationsService ||
+              (provider &&
+                typeof provider === 'object' &&
+                (provider as { provide?: unknown }).provide ===
+                  NotificationsService),
+          );
+
+          expect(serviceProviders).toHaveLength(1);
+        });
+      } finally {
+        if (previous === undefined) delete runtimeEnv().NODE_ENV;
+        else runtimeEnv().NODE_ENV = previous;
+      }
     });
   });
 

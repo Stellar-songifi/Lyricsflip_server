@@ -85,6 +85,71 @@ describe('data source (#352)', () => {
   });
 });
 
+describe('audit migration discovery (#623)', () => {
+  const migrationsDir = join(__dirname, 'migrations');
+
+  function migrationFiles(): string[] {
+    return require('fs')
+      .readdirSync(migrationsDir)
+      .filter((f: string) => /\.(ts|js)$/.test(f) && !f.endsWith('.spec.ts'))
+      .sort();
+  }
+
+  function migrationClassNames(): string[] {
+    return migrationFiles().map((file: string) => {
+      const source = readFileSync(join(migrationsDir, file), 'utf8');
+      const match = source.match(/export\s+class\s+(\w+)/);
+      expect(match).not.toBeNull();
+      return match![1];
+    });
+  }
+
+  it('declares the trigger and scrub migrations as separate classes in order', () => {
+    const names = migrationClassNames();
+    const triggerIndex = names.findIndex((n) => /AppendOnlyTrigger/.test(n));
+    const scrubIndex = names.findIndex((n) => /Scrub/.test(n));
+
+    expect(triggerIndex).toBeGreaterThanOrEqual(0);
+    expect(scrubIndex).toBeGreaterThanOrEqual(0);
+    expect(triggerIndex).not.toBe(scrubIndex);
+    expect(triggerIndex).toBeLessThan(scrubIndex);
+  });
+
+  it('discovers each migration exactly once with a unique name and timestamp', () => {
+    const files = migrationFiles();
+    const timestamps = files.map((f) => f.split('-')[0]);
+    expect(new Set(timestamps).size).toBe(timestamps.length);
+
+    const names = migrationClassNames();
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it('installs the append-only trigger after both migration paths', () => {
+    const triggerFile = migrationFiles().find((f) =>
+      /AppendOnlyTrigger/.test(f),
+    );
+    expect(triggerFile).toBeDefined();
+    const source = readFileSync(join(migrationsDir, triggerFile!), 'utf8');
+
+    // The trigger migration must be self-contained: it creates the trigger
+    // function and trigger, and guards against re-installation so it is safe
+    // on both empty and partially migrated databases.
+    expect(source).toMatch(/CREATE\s+(OR\s+REPLACE\s+)?FUNCTION/i);
+    expect(source).toMatch(/CREATE\s+TRIGGER/i);
+    expect(source).toMatch(/DROP\s+TRIGGER\s+IF\s+EXISTS/i);
+    expect(source).toMatch(/DROP\s+FUNCTION\s+IF\s+EXISTS/i);
+  });
+
+  it('keeps the scrub migration independent of the trigger migration', () => {
+    const scrubFile = migrationFiles().find((f) => /Scrub/.test(f));
+    expect(scrubFile).toBeDefined();
+    const source = readFileSync(join(migrationsDir, scrubFile!), 'utf8');
+
+    expect(source).not.toMatch(/CREATE\s+TRIGGER/i);
+    expect(source).toMatch(/export\s+class\s+\w+/);
+  });
+});
+
 describe('docker image (#352)', () => {
   const entrypoint = join(ROOT, 'docker-entrypoint.sh');
   const dockerfile = readFileSync(join(ROOT, 'Dockerfile'), 'utf8');

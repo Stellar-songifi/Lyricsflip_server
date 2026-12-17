@@ -402,6 +402,12 @@ export class RealtimeGateway
         ? realtimeRooms.session(id)
         : realtimeRooms.room(id);
     this.server.to(target).emit('spectator_count', { type, id, spectators });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Channel helpers
+  // ---------------------------------------------------------------------------
+
   /**
    * Removes every socket of `userId` from `channel` across all instances.
    * Used when a subscription is no longer valid (room leave, session end,
@@ -476,34 +482,9 @@ export class RealtimeGateway
     payload: object,
   ): void {
     if (!this.server || rooms.length === 0) return;
-    this.server
-      .to(rooms)
-      .emit(event, { ...payload });
+    this.server.to(rooms).emit(event, { ...payload });
   }
 
-  @OnEvent(RealtimeEvent.MATCH_FOUND)
-  onMatchFound(payload: { sessionId: string; players: string[] }): void {
-    this.deliver(payload.players.map(realtimeRooms.user), RealtimeEvent.MATCH_FOUND, {
-      sessionId: payload.sessionId,
-    });
-  }
-
-  @OnEvent(RealtimeEvent.TOURNAMENT_BRACKET_UPDATED)
-  onTournamentBracketUpdated(payload: { tournamentId: string; players: string[] }): void {
-    this.deliver(payload.players.map(realtimeRooms.user), RealtimeEvent.TOURNAMENT_BRACKET_UPDATED, {
-      tournamentId: payload.tournamentId,
-    });
-  }
-
-  @OnEvent(RealtimeEvent.PLAYER_JOINED)
-  onPlayerJoined(payload: PlayerJoinedPayload): void {
-    const rooms =
-      payload.scope === 'room' && payload.roomId
-        ? [realtimeRooms.room(payload.roomId)]
-        : payload.sessionId
-          ? [realtimeRooms.session(payload.sessionId)]
-          : [];
-    // The joining player may not have subscribed yet.
   /**
    * Delivers a scoreboard/round event to players and, when the channel is
    * spectatable, to its spectators too. Never used for answer payloads.
@@ -524,34 +505,49 @@ export class RealtimeGateway
       .emit(event, { ...payload });
   }
 
+  // ---------------------------------------------------------------------------
+  // Event handlers
+  // ---------------------------------------------------------------------------
+
+  @OnEvent(RealtimeEvent.MATCH_FOUND)
+  onMatchFound(payload: { sessionId: string; players: string[] }): void {
+    this.deliver(
+      payload.players.map(realtimeRooms.user),
+      RealtimeEvent.MATCH_FOUND,
+      { sessionId: payload.sessionId },
+    );
+  }
+
+  @OnEvent(RealtimeEvent.TOURNAMENT_BRACKET_UPDATED)
+  onTournamentBracketUpdated(payload: {
+    tournamentId: string;
+    players: string[];
+  }): void {
+    this.deliver(
+      payload.players.map(realtimeRooms.user),
+      RealtimeEvent.TOURNAMENT_BRACKET_UPDATED,
+      { tournamentId: payload.tournamentId },
+    );
+  }
+
+  @OnEvent(RealtimeEvent.PLAYER_JOINED)
+  onPlayerJoined(payload: PlayerJoinedPayload): void {
+    const rooms =
+      payload.scope === 'room' && payload.roomId
+        ? [realtimeRooms.room(payload.roomId)]
+        : payload.sessionId
+          ? [realtimeRooms.session(payload.sessionId)]
+          : [];
+    // The joining player may not have subscribed yet.
+    this.deliver(rooms, RealtimeEvent.PLAYER_JOINED, payload);
+  }
+
   @OnEvent('round.started')
   onRoundStarted(payload: RoundStartedPayload): void {
     this.deliverWithSpectators(
       'session',
       payload.sessionId,
       'round_started',
-      .emit(event, payload);
-  }
-
-  @OnEvent('player.joined')
-  handlePlayerJoined(payload: PlayerJoinedPayload): void {
-    this.deliver([realtimeRooms.room(payload.roomId)], 'player.joined', payload);
-  }
-
-  @OnEvent('round.started')
-  handleRoundStarted(payload: RoundStartedPayload): void {
-    this.deliver(
-      [realtimeRooms.session(payload.sessionId)],
-      'round.started',
-      payload,
-    );
-  }
-
-  @OnEvent('round.ended')
-  handleRoundEnded(payload: RoundEndedPayload): void {
-    this.deliver(
-      [realtimeRooms.session(payload.sessionId)],
-      'round.ended',
       payload,
     );
   }
@@ -577,11 +573,28 @@ export class RealtimeGateway
   }
 
   @OnEvent('player.joined')
-  onPlayerJoined(payload: PlayerJoinedPayload): void {
-    this.deliverWithSpectators(
-      'room',
-      payload.roomId,
-      'player_joined',
+  handlePlayerJoined(payload: PlayerJoinedPayload): void {
+    this.deliver([realtimeRooms.room(payload.roomId)], 'player.joined', payload);
+  }
+
+  @OnEvent('round.started')
+  handleRoundStarted(payload: RoundStartedPayload): void {
+    this.deliver(
+      [realtimeRooms.session(payload.sessionId)],
+      'round.started',
+      payload,
+    );
+  }
+
+  @OnEvent('round.ended')
+  handleRoundEnded(payload: RoundEndedPayload): void {
+    this.deliver(
+      [realtimeRooms.session(payload.sessionId)],
+      'round.ended',
+      payload,
+    );
+  }
+
   @OnEvent('wager.staked')
   handleWagerStaked(payload: WagerStakedPayload): void {
     this.deliver(
@@ -610,6 +623,7 @@ export class RealtimeGateway
       payload,
     );
   }
+
   @OnEvent('wager.settled')
   handleWagerSettled(payload: WagerSettledPayload): void {
     this.deliver(

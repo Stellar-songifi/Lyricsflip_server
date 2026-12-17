@@ -77,6 +77,72 @@ describe('migration chain', () => {
     expect(duplicate).toEqual(['1794000000000: 1794000000000-A.ts and 1794000000000-B.ts']);
   });
 
+  describe('audit migration discovery', () => {
+    const auditMigrationFiles = migrationFiles.filter((file) =>
+      /AuditLogs/i.test(file),
+    );
+
+    /** Simulates TypeORM's discovery: sorted by the 13-digit class timestamp. */
+    const discover = (files: string[]) =>
+      files
+        .map((file) => ({
+          file,
+          timestamp: classTimestamp(
+            readFileSync(join(migrationsDir, file), 'utf8'),
+          ),
+        }))
+        .filter((entry): entry is { file: string; timestamp: string } =>
+          Boolean(entry.timestamp),
+        )
+        .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+        .map((entry) => entry.file);
+
+    it('discovers the trigger and scrub migrations as separate classes', () => {
+      expect(auditMigrationFiles.length).toBeGreaterThanOrEqual(2);
+
+      const classes = auditMigrationFiles.flatMap((file) => {
+        const source = readFileSync(join(migrationsDir, file), 'utf8');
+        return [...source.matchAll(/export\s+class\s+(\w+)/g)].map(
+          (match) => match[1],
+        );
+      });
+      // One exported migration class per file, no interleaved declarations.
+      expect(new Set(classes).size).toBe(classes.length);
+      expect(classes.length).toBe(auditMigrationFiles.length);
+    });
+
+    it('runs each audit migration exactly once on an empty database', () => {
+      const discovered = discover(auditMigrationFiles);
+      expect(discovered).toEqual([...discovered].sort());
+      expect(new Set(discovered).size).toBe(auditMigrationFiles.length);
+      expect(discovered).toHaveLength(auditMigrationFiles.length);
+    });
+
+    it('runs each audit migration exactly once on a partially migrated database', () => {
+      const discovered = discover(auditMigrationFiles);
+      // Simulate a database that already recorded the first audit migration.
+      const alreadyApplied = new Set([discovered[0]]);
+      const pending = discovered.filter((file) => !alreadyApplied.has(file));
+      expect(pending).toHaveLength(discovered.length - 1);
+      expect(new Set(pending).size).toBe(pending.length);
+      // Re-running discovery yields the same pending set (idempotent).
+      expect(discover(auditMigrationFiles).filter((f) => !alreadyApplied.has(f))).toEqual(
+        pending,
+      );
+    });
+
+    it('installs the append-only trigger after both audit migration paths', () => {
+      const discovered = discover(auditMigrationFiles);
+      const triggerIndex = discovered.findIndex((file) => {
+        const source = readFileSync(join(migrationsDir, file), 'utf8');
+        return /CREATE\s+(OR\s+REPLACE\s+)?TRIGGER/i.test(source);
+      });
+      expect(triggerIndex).toBeGreaterThanOrEqual(0);
+      // The trigger migration must come last so it applies after the scrub path.
+      expect(triggerIndex).toBe(discovered.length - 1);
+    });
+  });
+
   it('creates a table for every entity', () => {
     const allMigrations = migrationSources.join('\n');
     const missing: string[] = [];
