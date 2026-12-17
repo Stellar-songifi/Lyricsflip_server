@@ -111,7 +111,18 @@ export const envValidationSchema = Joi.object({
 
   // Gameplay. ROUND_ANSWER_WINDOW_SECONDS is how long a player has to score on
   // a round; SESSION_TIMEOUT_MINUTES is how long a session may sit idle.
-  ROUND_ANSWER_WINDOW_SECONDS: Joi.number().integer().min(1).default(20),
+  // ROUND_TIMEOUT_SECONDS is the hard round lifetime; the answer window must
+  // never exceed it (#652).
+  ROUND_ANSWER_WINDOW_SECONDS: Joi.number()
+    .integer()
+    .min(1)
+    .max(Joi.ref('ROUND_TIMEOUT_SECONDS'))
+    .default(20)
+    .messages({
+      'number.max':
+        'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
+    }),
+  ROUND_TIMEOUT_SECONDS: Joi.number().integer().min(1).default(120),
   SESSION_TIMEOUT_MINUTES: Joi.number().integer().min(1).default(30),
 
   // Misc. SEED_ADMIN_* are read by ProductionSafetyCheck to refuse booting
@@ -315,4 +326,20 @@ export const envValidationSchema = Joi.object({
   THROTTLE_GUESS_LIMIT: Joi.number().integer().min(1).default(30),
   THROTTLE_EXPORT_TTL_MS: Joi.number().integer().min(1).default(60000),
   THROTTLE_EXPORT_LIMIT: Joi.number().integer().min(1).default(10),
-}).unknown(true);
+})
+  .unknown(true)
+  .custom((value: Record<string, unknown>, helpers: Joi.CustomHelpers) => {
+    const window = Number(value.ROUND_ANSWER_WINDOW_SECONDS);
+    const lifetime = Number(value.ROUND_TIMEOUT_SECONDS);
+    if (window > lifetime) {
+      return helpers.error('any.custom', {
+        message:
+          'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
+      });
+    }
+    return value;
+  })
+  .messages({
+    'any.custom':
+      'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
+  });
