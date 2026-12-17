@@ -19,6 +19,7 @@ import { Role } from './roles/role.enum';
 import { AuthTokenService } from './services/auth-token.service';
 import { EmailVerificationService } from './services/email-verification.service';
 import { PasswordResetService } from './services/password-reset.service';
+import { StellarAuthService } from './services/stellar-auth.service';
 import { User } from '../users/entities/user.entity';
 import { RefreshToken } from './entities/refresh-token.entity';
 import { truncateIp } from '../common/utils/ip.util';
@@ -68,6 +69,7 @@ export class AuthService {
     private authTokenService: AuthTokenService,
     private emailVerificationService: EmailVerificationService,
     private passwordResetService: PasswordResetService,
+    private stellarAuthService: StellarAuthService,
   ) {}
 
   async signup(
@@ -410,6 +412,31 @@ export class AuthService {
         { revokedAt: new Date() },
       );
     });
+  }
+
+  /**
+   * Authenticates a user with a Stellar wallet signature. Delegates
+   * signature verification and challenge handling to the concrete
+   * StellarAuthService, then issues the same token pair as password login.
+   */
+  async walletLogin(
+    walletAddress: string,
+    signature: string,
+    message: string,
+    context: ClientContext = {},
+  ): Promise<AuthResult> {
+    const user = await this.stellarAuthService.verifySignature(
+      walletAddress,
+      signature,
+      message,
+    );
+
+    this.authTokenService.assertActive(user);
+
+    user.lastLoginAt = new Date();
+    await this.userRepository.save(user);
+
+    return this.issueAuthResult(user, context);
   }
 
   /** Issues a token pair and returns it alongside the user. */
