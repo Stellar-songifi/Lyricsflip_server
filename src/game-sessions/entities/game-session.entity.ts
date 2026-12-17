@@ -94,6 +94,14 @@ export class GameSession {
   @Column({ type: 'bigint', nullable: true })
   wagerStroops: string | null;
 
+  /** Shared by every game of a best-of-N series; null for a one-off game. */
+  @Column({ type: 'uuid', nullable: true })
+  seriesId: string | null;
+
+  /** Games in the series (3 or 5); null for a one-off game. */
+  @Column({ type: 'int', nullable: true })
+  seriesLength: number | null;
+
   // Whether this session has an active wager
   @Column({ type: 'boolean', default: false })
   hasWager: boolean;

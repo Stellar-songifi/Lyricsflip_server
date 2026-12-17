@@ -14,11 +14,6 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import {
-  Logger,
-  NotFoundException,
-  UsePipes,
-  ValidationPipe,
-} from '@nestjs/common';
   HttpStatus,
   Logger,
   NotFoundException,
@@ -26,11 +21,10 @@ import {
   UsePipes,
   ValidationPipe,
 } from '@nestjs/common';
-import { Logger, NotFoundException, UsePipes } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { GameLogicService } from './game.service';
 import { RandomLyricOptionsDto } from './dto/random-lyrics-option.dto';
-import { GuessDto } from './dto/guess.dto';
+import { SubmitGuessDto } from './dto/guess.dto';
 import { SocketUser } from '../auth/auth-context.util';
 import { authenticateSocket } from '../auth/socket-auth.util';
 import { JwtService } from '@nestjs/jwt';
@@ -38,16 +32,10 @@ import { ConfigService } from '@nestjs/config';
 import { allowsWebSocketOrigin } from '../common/security/cors';
 import { RealtimeEvent } from '../realtime/realtime.events';
 import { WsRateLimiter } from '../common/websocket/ws-rate-limiter';
-import { WsConnectionLimiter } from '../common/websocket/ws-connection-limiter';
 import {
+  DEFAULT_WS_MAX_HTTP_BUFFER_SIZE,
   WsConnectionLimiter,
-  WS_MAX_HTTP_BUFFER_SIZE,
 } from '../common/websocket/ws-connection-limiter';
-import { registerSocketAuth } from '../realtime/socket-auth';
-import {
-  socketCorsOptions,
-  socketValidationPipe,
-} from '../realtime/socket-config';
 
 interface GameSession {
   playerId: string;
@@ -74,7 +62,6 @@ interface GameSession {
       ),
   }),
 )
-@UsePipes(socketValidationPipe)
 @WebSocketGateway({
   cors: {
     // Same allow-list as the HTTP API (FRONTEND_URL), evaluated per request.
@@ -86,7 +73,8 @@ interface GameSession {
     },
     credentials: true,
   },
-  cors: socketCorsOptions,
+  // Oversized frames are dropped by the transport before they reach a handler.
+  maxHttpBufferSize: DEFAULT_WS_MAX_HTTP_BUFFER_SIZE,
   namespace: '/game',
 })
 export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -98,13 +86,15 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
   // independently. Authoritative round/score state lives in the database.
   private sessions = new Map<string, GameSession>();
   private readonly rateLimiter = new WsRateLimiter();
-  private readonly connectionLimiter = new WsConnectionLimiter();
+  private readonly connectionLimiter: WsConnectionLimiter;
 
   constructor(
     private readonly gameLogicService: GameLogicService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
-  ) {}
+  ) {
+    this.connectionLimiter = new WsConnectionLimiter(this.configService);
+  }
 
   /**
    * Returns false (and rejects the event with a RATE_LIMITED error) if the
@@ -112,17 +102,13 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
    * processed by the handler.
    */
   private allow(client: Socket, event: string): boolean {
-    const result = this.rateLimiter.consume(client, event);
-    if (!result.allowed) {
+    if (!this.rateLimiter.consume(client, event)) {
       client.emit('error', {
         code: ErrorCode.RATE_LIMITED,
         message: `Rate limit exceeded for ${event}`,
         event,
-        retryAfterMs: result.retryAfterMs,
       });
-      this.logger.warn(
-        `Rate limited ${client.id} on ${event} (retry in ${result.retryAfterMs}ms)`,
-      );
+      this.logger.warn(`Rate limited ${client.id} on ${event}`);
       return false;
     }
     return true;
@@ -138,16 +124,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
         this.configService,
       );
       userId = user.id;
-    } catch {
-      const authenticated = await authenticateSocket(client);
-      userId = authenticated.userId;
-      user = authenticated.user;
     } catch (error) {
-    // Authentication is handled by the shared io.use middleware, which sets
-    // client.data.user/userId or rejects the handshake before we get here.
-    registerSocketAuth(this.server);
-    const userId: string | undefined = client.data?.userId;
-    if (!userId) {
       this.logger.warn(`Rejected unauthenticated connection: ${client.id}`);
       client.emit('error', {
         code:
@@ -160,7 +137,11 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return;
     }
 
-    if (!(await this.connectionLimiter.acquire(userId, client.id))) {
+    // Read by @GetUser, RolesGuard and JwtAuthGuard in handlers.
+    client.data.userId = userId;
+    client.data.user = user;
+
+    if (!(await this.connectionLimiter.acquire(userId, client.id)).allowed) {
       client.emit('error', {
         code: ErrorCode.RATE_LIMITED,
         message: 'Too many concurrent connections',
@@ -303,7 +284,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage('submitGuess')
   async handleSubmitGuess(
-    @MessageBody() guessDto: Omit<GuessDto, 'roundId'>,
+    @MessageBody() guessDto: SubmitGuessDto,
     @ConnectedSocket() client: Socket,
   ) {
     if (!this.allow(client, 'submitGuess')) return;
@@ -329,21 +310,11 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
         });
         return;
       }
-    const session = this.sessions.get(client.id);
-    if (!session) {
-      client.emit('error', { message: 'Session not found' });
-      return;
-    }
-    if (!session.currentRoundId) {
-      client.emit('error', { message: 'No active round' });
-      return;
-    }
 
-    try {
       const result = await this.gameLogicService.submitGuess(
         session.playerId,
-        session.currentRoundId,
-        guessDto.guess,
+        roundId,
+        guessDto.guessValue,
       );
       session.currentRoundId = undefined;
       client.emit('guessResult', result);
@@ -418,12 +389,6 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
         code: ErrorCode.NOT_FOUND,
         message: 'Session not found',
       });
-      if (error instanceof WsException) {
-        client.emit('error', error.getError());
-        return;
-      }
-      this.logger.error('Error handling guess submission', error.stack);
-      client.emit('error', { message: 'Failed to submit guess' });
     }
   }
 }
