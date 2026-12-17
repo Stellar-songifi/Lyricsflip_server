@@ -158,6 +158,7 @@ import * as path from 'path';
     MetricsModule,
     AchievementsModule,
     JobsModule,
+    HealthModule,
   ],
   controllers: [AppController],
   providers: [
