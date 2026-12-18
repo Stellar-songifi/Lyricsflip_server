@@ -13,10 +13,7 @@ import { LoggerService } from './common/services/logger.service';
 import { configureApp } from './app.setup';
 import { RedisIoAdapter } from './realtime/redis-io.adapter';
 import { runProductionSafetyCheck } from './config/production-safety.check';
-import {
-  allowedOrigins,
-  allowsWebSocketWithoutOrigin,
-} from './common/security/cors';
+import { allowsWebSocketWithoutOrigin } from './common/security/cors';
 
 /**
  * Reads a positive integer of milliseconds from the environment, falling back
@@ -143,13 +140,9 @@ async function bootstrap() {
     });
   }
 
-  // CORS must be registered before the server starts listening, otherwise the
-  // configuration is not applied to the running HTTP adapter. FRONTEND_URL may
-  // hold a comma-separated list of allowed origins.
-  app.enableCors({
-    origin: allowedOrigins(),
-    credentials: true,
-  });
+  // CORS is registered once by configureApp() above, which runs before the
+  // server starts listening so the configuration is applied to the running
+  // HTTP adapter.
 
   // Server timeouts. Slow clients that trickle headers or bodies are cut off
   // at requestTimeout / headersTimeout. keepAliveTimeout is deliberately set

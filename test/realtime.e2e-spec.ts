@@ -12,6 +12,7 @@ import { GameSession } from '../src/game-sessions/entities/game-session.entity';
 import { RoomUser } from '../src/rooms/entities/room-user.entity';
 import { RealtimeGateway } from '../src/realtime/realtime.gateway';
 import { RealtimeEvent } from '../src/realtime/realtime.events';
+import { realtimeRooms } from '../src/realtime/realtime.rooms';
 import { SocketAuthenticator } from '../src/auth/socket-authenticator';
 import { jwtKeyId } from '../src/auth/jwt-key.util';
 
@@ -205,6 +206,11 @@ describe('Realtime (e2e)', () => {
     expect(carolHears).not.toHaveBeenCalled();
   });
 
+  it('delivers a service event to one subscribed socket exactly once', async () => {
+    const [a, b] = await Promise.all([connect(alice), connect(bob)]);
+
+    await expect(
+      a.emitWithAck('subscribe', { type: 'session', id: sessionId }),
   it('revokes a channel for every socket of a player without affecting other memberships', async () => {
     const [a1, a2, b] = await Promise.all([
       connect(alice),
@@ -222,6 +228,15 @@ describe('Realtime (e2e)', () => {
       b.emitWithAck('subscribe', { type: 'session', id: sessionId }),
     ).resolves.toMatchObject({ ok: true });
 
+    const room = realtimeRooms.session(sessionId);
+    expect(room).toBe(`session:${sessionId}`);
+
+    const aliceHears = jest.fn();
+    const bobHears = jest.fn();
+    a.on('round.started', aliceHears);
+    b.on('round.started', bobHears);
+
+    const received = next(a, 'round.started');
     const gateway = app.get(RealtimeGateway);
     await gateway.revokeChannel(alice, `session:${sessionId}`);
 
@@ -238,6 +253,13 @@ describe('Realtime (e2e)', () => {
       expiresAt: new Date(),
       answerWindowSeconds: 20,
     });
+    const payload = await received;
+    expect(payload).toMatchObject({ roundId: 'r2', sessionId, userId: alice });
+
+    // Allow any duplicate delivery to surface before asserting.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(aliceHears).toHaveBeenCalledTimes(1);
+    expect(bobHears).toHaveBeenCalledTimes(1);
     await expect(bobStarted).resolves.toMatchObject({
       roundId: 'r2',
       userId: alice,

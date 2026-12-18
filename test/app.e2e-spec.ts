@@ -1,4 +1,5 @@
 import { runtimeEnv } from '../src/config/runtime-env';
+import { configureApp } from '../src/app.setup';
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
 import * as request from 'supertest';
@@ -14,6 +15,7 @@ describe('AppController (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    configureApp(app);
     await app.init();
   });
 
@@ -26,25 +28,46 @@ describe('AppController (e2e)', () => {
 
   describe('CORS', () => {
     const allowedOrigin = 'http://localhost:3000';
+    const secondAllowedOrigin = 'http://localhost:4000';
     const disallowedOrigin = 'http://evil.example.com';
 
-    beforeEach(() => {
-      runtimeEnv().FRONTEND_URL = allowedOrigin;
-      app.enableCors({
-        origin: runtimeEnv()
-          .FRONTEND_URL.split(',')
-          .map((o) => o.trim()),
-        credentials: true,
-      });
+    beforeEach(async () => {
+      runtimeEnv().FRONTEND_URL = `${allowedOrigin}, ${secondAllowedOrigin}`;
+      await app.close();
+
+      const moduleFixture: TestingModule = await Test.createTestingModule({
+        imports: [AppModule],
+      }).compile();
+
+      app = moduleFixture.createNestApplication();
+      configureApp(app);
+      await app.init();
     });
 
-    it('allows preflight requests from an allowed origin', () => {
+    it('allows preflight requests from a configured origin', () => {
       return request(app.getHttpServer())
         .options('/')
         .set('Origin', allowedOrigin)
         .set('Access-Control-Request-Method', 'GET')
         .expect(204)
-        .expect('Access-Control-Allow-Origin', allowedOrigin);
+        .expect((res) => {
+          const header = res.headers['access-control-allow-origin'];
+          expect(typeof header).toBe('string');
+          expect(header).toBe(allowedOrigin);
+        });
+    });
+
+    it('allows preflight requests from the second configured origin', () => {
+      return request(app.getHttpServer())
+        .options('/')
+        .set('Origin', secondAllowedOrigin)
+        .set('Access-Control-Request-Method', 'GET')
+        .expect(204)
+        .expect((res) => {
+          const header = res.headers['access-control-allow-origin'];
+          expect(typeof header).toBe('string');
+          expect(header).toBe(secondAllowedOrigin);
+        });
     });
 
     it('does not allow requests from a disallowed origin', () => {

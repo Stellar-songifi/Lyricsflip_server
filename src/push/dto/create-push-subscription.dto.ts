@@ -1,0 +1,87 @@
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Type } from 'class-transformer';
+import {
+  IsIn,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  IsUrl,
+  ValidateNested,
+} from 'class-validator';
+
+export const PUSH_PLATFORMS = ['web', 'android', 'ios'] as const;
+export type PushPlatform = (typeof PUSH_PLATFORMS)[number];
+
+export class WebPushKeysDto {
+  @ApiProperty({
+    description: 'Base64url-encoded P-256 ECDH public key from the browser subscription.',
+    example: 'BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM',
+  })
+  @IsString()
+  @IsNotEmpty()
+  p256dh!: string;
+
+  @ApiProperty({
+    description: 'Base64url-encoded authentication secret from the browser subscription.',
+    example: 'tBHItJI5svbpez7KI4CCXg',
+  })
+  @IsString()
+  @IsNotEmpty()
+  auth!: string;
+}
+
+export class WebPushSubscriptionDto {
+  @ApiProperty({
+    description: 'Push service endpoint URL provided by the browser.',
+    example: 'https://fcm.googleapis.com/fcm/send/dpH5lCsTSSM:APA91bH...',
+  })
+  @IsUrl({ require_tld: false, require_protocol: true })
+  @IsNotEmpty()
+  endpoint!: string;
+
+  @ApiProperty({
+    description: 'Encryption keys required to encrypt the push payload.',
+    type: () => WebPushKeysDto,
+  })
+  @ValidateNested()
+  @Type(() => WebPushKeysDto)
+  keys!: WebPushKeysDto;
+}
+
+export class CreatePushSubscriptionDto {
+  @ApiPropertyOptional({
+    description: 'Web Push (VAPID) subscription details.',
+    type: () => WebPushSubscriptionDto,
+  })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => WebPushSubscriptionDto)
+  webPush?: WebPushSubscriptionDto;
+
+  @ApiPropertyOptional({
+    description: 'Firebase Cloud Messaging device token.',
+    example: 'fcm-token-example',
+  })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  fcmToken?: string;
+
+  @ApiPropertyOptional({
+    description: 'Apple Push Notification service device token.',
+    example: 'apns-token-example',
+  })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  apnsToken?: string;
+
+  @ApiPropertyOptional({
+    description: 'Client platform that registered the subscription.',
+    enum: PUSH_PLATFORMS,
+    example: 'web',
+  })
+  @IsOptional()
+  @IsIn(PUSH_PLATFORMS)
+  platform?: PushPlatform;
+}

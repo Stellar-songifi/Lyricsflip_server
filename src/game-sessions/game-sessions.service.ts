@@ -21,7 +21,9 @@ import {
   GameSession,
   GameSessionStatus,
   GameMode,
+  GameCategory,
 } from './entities/game-session.entity';
+import { RematchDto } from './dto/rematch.dto';
 import { CreateGameSessionDto } from './dto/create-game-session.dto';
 import { UpdateGameSessionDto } from './dto/update-game-session.dto';
 import { User } from '../users/entities/user.entity';
@@ -259,6 +261,8 @@ export class GameSessionsService {
   async rematch(
     sessionId: string,
     player: User,
+    dto?: { seriesLength?: 3 | 5 },
+    dto: RematchDto = {},
   ): Promise<CreateGameSessionResponse> {
     const original = await this.gameSessionRepository.findOne({
       where: { id: sessionId },
@@ -271,30 +275,18 @@ export class GameSessionsService {
 
     const isPlayerOne = original.player?.id === player.id;
     const isPlayerTwo = original.playerTwoId === player.id;
-
-    if (this.isExpired(gameSession)) {
-      await this.abandonInvitation(gameSession);
-      throw new DomainException(
-        ErrorCode.INVITATION_EXPIRED,
-        HttpStatus.GONE,
-        'This invitation has expired',
+    if (!isPlayerOne && !isPlayerTwo) {
+      throw new ForbiddenException('You are not a player in this session');
+    }
+    if (original.status !== GameSessionStatus.COMPLETED) {
+      throw new BadRequestException(
+        'A rematch can only be offered after the game has finished',
       );
+
     if (!isPlayerOne && !isPlayerTwo) {
       throw new ForbiddenException('You are not a player in this session');
     }
 
-    if (!gameSession.player) {
-      throw new ForbiddenException('This interaction is unavailable');
-    }
-    await assertPlayersCanInteract(
-      this.userRepository.manager,
-      gameSession.player.id,
-      user.id,
-    );
-
-    if (!this.isWagered(gameSession)) {
-      gameSession.status = GameSessionStatus.IN_PROGRESS;
-      return this.gameSessionRepository.save(gameSession);
     if (original.status !== GameSessionStatus.COMPLETED) {
       throw new BadRequestException(
         'A rematch can only be offered after the game has finished',
@@ -309,9 +301,133 @@ export class GameSessionsService {
       );
     }
 
+    await assertPlayersCanInteract(
+      this.userRepository.manager,
+      player.id,
+      opponentId,
+    );
+
     // Series bookkeeping: continue the run, or start a fresh one.
     const seriesId = original.seriesId ?? original.id;
-    const seriesLength = original.seriesLength ?? DEFAULT_SERIES_LENGTH;
+    const seriesLength = Math.min(
+      original.seriesLength ?? dto.seriesLength ?? DEFAULT_SERIES_LENGTH,
+      MAX_SERIES_LENGTH,
+    );
+
+    if (original.seriesId) {
+      const seriesSessions = await this.gameSessionRepository.find({
+        where: { seriesId },
+      });
+
+      if (this.isSeriesDecided(seriesSessions, seriesLength)) {
+        throw new BadRequestException(
+          'This series has already been decided; start a new one',
+        );
+      }
+    } else if (seriesLength > DEFAULT_SERIES_LENGTH) {
+      // The finished game becomes the first game of the new series.
+      original.seriesId = seriesId;
+      original.seriesLength = seriesLength;
+      await this.gameSessionRepository.save(original);
+    }
+
+    const rematchSession = this.gameSessionRepository.create({
+      mode: original.mode,
+      category: original.category,
+      player,
+      playerTwoId: opponentId,
+      hasWager: original.hasWager,
+      wagerStroops: original.wagerStroops ?? null,
+      seriesId: seriesLength > DEFAULT_SERIES_LENGTH ? seriesId : null,
+      seriesLength: seriesLength > DEFAULT_SERIES_LENGTH ? seriesLength : null,
+      status: GameSessionStatus.WAITING_FOR_PLAYER,
+    });
+
+    const saved = await this.gameSessionRepository.save(rematchSession);
+
+    if (original.hasWager && original.wagerStroops) {
+      const wagerResult = await this.wagerService.createWager({
+        sessionId: saved.id,
+        playerAId: player.id,
+        playerBId: opponentId,
+        stake: original.wagerStroops,
+      });
+
+      if (!wagerResult.success) {
+        await this.gameSessionRepository.delete(saved.id);
+        throw new DomainException(
+          wagerResult.code ?? ErrorCode.BAD_REQUEST,
+          HttpStatus.BAD_REQUEST,
+          `Failed to create wager: ${wagerResult.message}`,
+        );
+      }
+
+      return {
+        ...saved,
+        wager: wagerResult.wager,
+        ...(wagerResult.pendingSignatures?.length
+          ? { pendingSignatures: wagerResult.pendingSignatures }
+          : {}),
+      };
+    }
+
+    return saved;
+  }
+
+  async accept(
+    sessionId: string,
+    user: User,
+  ): Promise<CreateGameSessionResponse> {
+    const gameSession = await this.requireInvitation(sessionId, user);
+
+    if (this.isExpired(gameSession)) {
+      await this.abandonInvitation(gameSession);
+      throw new DomainException(
+        ErrorCode.INVITATION_EXPIRED,
+        HttpStatus.GONE,
+        'This invitation has expired',
+      );
+    }
+
+    if (!gameSession.player) {
+      throw new ForbiddenException('This interaction is unavailable');
+    }
+    await assertPlayersCanInteract(
+      this.userRepository.manager,
+      gameSession.player.id,
+      user.id,
+    );
+
+    if (!this.isWagered(gameSession)) {
+      gameSession.status = GameSessionStatus.IN_PROGRESS;
+      return this.gameSessionRepository.save(gameSession);
+    }
+
+    const wagerResult = await this.wagerService.acceptWager(sessionId, user.id);
+
+    if (!wagerResult.success) {
+      throw new DomainException(
+        wagerResult.code ?? ErrorCode.BAD_REQUEST,
+        HttpStatus.BAD_REQUEST,
+        `Failed to accept wager: ${wagerResult.message}`,
+      );
+    }
+
+    const seriesId = original.seriesId ?? original.id;
+    const seriesLength =
+      original.seriesLength ?? dto?.seriesLength ?? DEFAULT_SERIES_LENGTH;
+
+    if (original.seriesId) {
+      const seriesSessions = await this.gameSessionRepository.find({
+        where: { seriesId },
+      });
+      if (this.isSeriesDecided(seriesSessions, seriesLength)) {
+        throw new ConflictException(
+          'This series has already been decided; start a new one',
+        );
+      }
+    gameSession.status = GameSessionStatus.IN_PROGRESS;
+    const saved = await this.gameSessionRepository.save(gameSession);
 
     return {
       ...saved,
@@ -339,19 +455,151 @@ export class GameSessionsService {
         createdAt: LessThan(new Date(Date.now() - this.invitationTtlMs)),
       },
     });
-    if (original.seriesId) {
-      const seriesSessions = await this.gameSessionRepository.find({
-        where: { seriesId },
-      });
 
-      if (this.isSeriesDecided(seriesSessions, seriesLength)) {
-        throw new ConflictException(
-          'This series has already been decided; start a new one',
-        );
+    for (const gameSession of expired) {
+      await this.abandonInvitation(gameSession);
+    }
+
+    if (original.successorId) {
+      const existing = await this.gameSessionRepository.findOne({
+        where: { id: original.successorId },
+      });
+      if (existing) {
+        return existing;
       }
     }
 
-    return expired.length;
+    const existingContinuation = await this.gameSessionRepository.findOne({
+      where: {
+        previousMatchId: original.id,
+        status: GameSessionStatus.WAITING_FOR_PLAYER,
+      },
+    });
+    if (existingContinuation) {
+      return existingContinuation;
+    }
+
+    await assertPlayersCanInteract(
+      this.userRepository.manager,
+      isPlayerOne ? original.player.id : original.playerTwoId,
+      isPlayerOne ? original.playerTwoId : original.player.id,
+    );
+
+    const rematchSession = this.gameSessionRepository.create({
+      mode: original.mode,
+      player,
+      playerTwoId: opponentId,
+      hasWager: original.hasWager,
+      wagerStroops: original.wagerStroops ?? null,
+      seriesId,
+      seriesLength,
+      previousMatchId: original.id,
+      status: GameSessionStatus.WAITING_FOR_PLAYER,
+    });
+
+    const saved = await this.gameSessionRepository.save(rematchSession);
+    await this.gameSessionRepository.update(original.id, {
+      successorId: saved.id,
+    });
+
+    if (original.hasWager && original.wagerStroops) {
+      const wagerResult = await this.wagerService.createWager({
+        sessionId: saved.id,
+        playerAId: player.id,
+        playerBId: opponentId,
+        stake: original.wagerStroops as Stroops,
+      });
+      if (!wagerResult.success) {
+        await this.gameSessionRepository.delete(saved.id);
+        await this.gameSessionRepository.update(original.id, {
+          successorId: null,
+        });
+        throw new BadRequestException(
+          `Failed to create wager: ${wagerResult.message}`,
+        );
+      }
+      return {
+        ...saved,
+        wager: wagerResult.wager,
+        ...(wagerResult.pendingSignatures?.length
+          ? { pendingSignatures: wagerResult.pendingSignatures }
+          : {}),
+      };
+  private async requireInvitation(
+    sessionId: string,
+    user: User,
+  ): Promise<GameSession> {
+    const gameSession = await this.gameSessionRepository.findOne({
+      where: { id: sessionId },
+      relations: { player: true },
+    });
+
+    if (!gameSession) {
+      throw new NotFoundException(
+        `Game session with ID "${sessionId}" not found`,
+      );
+    }
+
+    if (gameSession.playerTwoId !== user.id) {
+      throw new ForbiddenException('You were not invited to this session');
+    }
+
+    if (gameSession.status !== GameSessionStatus.WAITING_FOR_PLAYER) {
+      throw new BadRequestException(
+        `This invitation is no longer open (status: ${gameSession.status})`,
+      );
+    }
+
+    return gameSession;
+  }
+
+  private async abandonInvitation(
+    gameSession: GameSession,
+  ): Promise<{ gameSession: GameSession; wagerResult?: WagerResult }> {
+    gameSession.status = GameSessionStatus.ABANDONED;
+    const saved = await this.gameSessionRepository.save(gameSession);
+
+    if (!this.isWagered(gameSession)) {
+      return { gameSession: saved };
+    }
+
+    // Only player one can have staked, so this returns their stake in full.
+    const wagerResult = await this.wagerService.resolveWagerAsDraw(
+      gameSession.id,
+    );
+
+    if (!wagerResult.success) {
+      this.logger.error(
+        `Refund for abandoned invitation ${gameSession.id} failed: ${wagerResult.message}`,
+      );
+    }
+
+    return saved;
+  }
+
+  /** Player two declines an invitation; player one's stake is refunded. */
+  async decline(
+    sessionId: string,
+    user: User,
+  ): Promise<{ gameSession: GameSession; wagerResult?: WagerResult }> {
+    const gameSession = await this.requireInvitation(sessionId, user);
+    return this.abandonInvitation(gameSession);
+  }
+
+  /** Abandons invitations left unanswered too long, refunding player one. */
+  async expireInvitations(): Promise<number> {
+    const expired = await this.gameSessionRepository.find({
+      where: {
+        status: GameSessionStatus.WAITING_FOR_PLAYER,
+        createdAt: LessThan(new Date(Date.now() - this.invitationTtlMs)),
+      },
+    });
+    let expiredCount = 0;
+    for (const invitation of expired) {
+      await this.abandonInvitation(invitation);
+      expiredCount += 1;
+    }
+    return expiredCount;
   }
 
   private async requireInvitation(
@@ -361,44 +609,80 @@ export class GameSessionsService {
     const gameSession = await this.gameSessionRepository.findOne({
       where: { id: sessionId },
       relations: { player: true },
-    const rematchSession = this.gameSessionRepository.create({
-      mode: original.mode,
-      player,
-      playerTwoId: opponentId,
-      hasWager: original.hasWager,
-      wagerStroops: original.wagerStroops ?? null,
-      seriesId,
-      seriesLength,
-      status: GameSessionStatus.WAITING_FOR_PLAYER,
     });
+    if (!gameSession) {
+      throw new NotFoundException(`Game session ${sessionId} not found`);
+    }
+    if (gameSession.status !== GameSessionStatus.WAITING_FOR_PLAYER) {
+      throw new BadRequestException('This session is not waiting for a player');
+    }
+    if (gameSession.playerTwoId !== user.id) {
+      throw new ForbiddenException('Only the invited player can accept');
+    }
+    if (this.isExpired(gameSession)) {
+      await this.abandonInvitation(gameSession);
+      throw new DomainException(
+        ErrorCode.INVITATION_EXPIRED,
+        HttpStatus.GONE,
+        'This invitation has expired',
+      );
+    }
+    return gameSession;
+  }
 
-    const saved = await this.gameSessionRepository.save(rematchSession);
+  async accept(
+    sessionId: string,
+    user: User,
+  ): Promise<{ gameSession: GameSession; wagerResult?: WagerResult }> {
+    const gameSession = await this.requireInvitation(sessionId, user);
+    if (!gameSession.player) {
+      throw new ForbiddenException('This interaction is unavailable');
+    }
+    await assertPlayersCanInteract(
+      this.userRepository.manager,
+      gameSession.player.id,
+      user.id,
+    );
 
-    if (original.hasWager && original.wagerStroops) {
-      const wagerResult = await this.wagerService.createWager({
-        sessionId: saved.id,
-        playerAId: player.id,
-        playerBId: opponentId,
-        stake: original.wagerStroops as Stroops,
-      });
-
-      if (!wagerResult.success) {
-        await this.gameSessionRepository.delete(saved.id);
-        throw new BadRequestException(
-          `Failed to create wager: ${wagerResult.message}`,
-        );
-      }
-
+    if (!this.isWagered(gameSession)) {
+      gameSession.status = GameSessionStatus.IN_PROGRESS;
       return {
-        ...saved,
-        wager: wagerResult.wager,
-        ...(wagerResult.pendingSignatures?.length
-          ? { pendingSignatures: wagerResult.pendingSignatures }
-          : {}),
+        gameSession: await this.gameSessionRepository.save(gameSession),
       };
     }
 
-    return { gameSession: saved, wagerResult };
+    const wagerResult = await this.wagerService.acceptWager(
+      sessionId,
+      user.id,
+    );
+    if (!wagerResult.success) {
+      throw new BadRequestException(
+        `Failed to accept wager: ${wagerResult.message}`,
+      );
+    }
+
+    gameSession.status = GameSessionStatus.IN_PROGRESS;
+    return {
+      gameSession: await this.gameSessionRepository.save(gameSession),
+      wagerResult,
+    };
+  }
+
+  private async abandonInvitation(
+    gameSession: GameSession,
+  ): Promise<{ gameSession: GameSession; wagerResult?: WagerResult }> {
+    gameSession.status = GameSessionStatus.ABANDONED;
+    const saved = await this.gameSessionRepository.save(gameSession);
+    let wagerResult: WagerResult | undefined;
+    if (this.isWagered(gameSession)) {
+      wagerResult = await this.wagerService.resolveWagerAsDraw(gameSession.id);
+    }
+    if (gameSession.previousMatchId) {
+      await this.gameSessionRepository.update(gameSession.previousMatchId, {
+        successorId: null,
+      });
+    }
+    return wagerResult ? { gameSession: saved, wagerResult } : { gameSession: saved };
   }
 
   private isWagered(gameSession: GameSession): boolean {
@@ -407,7 +691,42 @@ export class GameSessionsService {
 
   private isExpired(gameSession: GameSession): boolean {
     return gameSession.createdAt.getTime() <= Date.now() - this.invitationTtlMs;
-    return saved;
+  }
+
+  /**
+   * Loads a session. When `user` is given, it must be one of the session's
+   * players or an admin; internal callers that have already decided who may
+   * act omit it.
+   */
+  async findOne(id: string, user?: User): Promise<GameSession> {
+    const gameSession = await this.gameSessionRepository.findOne({
+      where: { id },
+      relations: ['player'],
+    });
+
+    if (!gameSession) {
+      throw new NotFoundException(`Game session with ID "${id}" not found`);
+    }
+
+    if (user) {
+      this.assertParticipant(gameSession, user);
+    }
+
+    return gameSession;
+  }
+
+  async update(
+    id: string,
+    updateGameSessionDto: UpdateGameSessionDto,
+    user: User,
+  ): Promise<GameSession> {
+    const gameSession = await this.findOne(id, user);
+    // Only the fields the narrow DTO allows; anything else was already
+    // rejected by validation, and is not copied even if it slipped through.
+    if (updateGameSessionDto.category !== undefined) {
+      gameSession.category = updateGameSessionDto.category;
+    }
+    return this.gameSessionRepository.save(gameSession);
   }
 
   /**
@@ -419,6 +738,20 @@ export class GameSessionsService {
     sessionId: string,
     winnerId: string,
   ): Promise<{ seriesId: string | null; decided: boolean; winnerId: string | null }> {
+    const persistResult = async (manager: Repository<GameSession>) => {
+      const session = await manager.findOne({
+        where: { id: sessionId },
+        relations: ['player'],
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!session) {
+        throw new NotFoundException(`Game session ${sessionId} not found`);
+      }
+  ): Promise<{
+    seriesId: string | null;
+    decided: boolean;
+    winnerId: string | null;
+  }> {
     const session = await this.gameSessionRepository.findOne({
       where: { id: sessionId },
     });
@@ -431,18 +764,53 @@ export class GameSessionsService {
       return { seriesId: null, decided: false, winnerId: null };
     }
 
-    const seriesSessions = await this.gameSessionRepository.find({
-      where: { seriesId: session.seriesId },
-    });
+      const isParticipant =
+        session.player?.id === winnerId || session.playerTwoId === winnerId;
+      if (!isParticipant) {
+        throw new BadRequestException(
+          'The series winner must be one of the session participants',
+        );
+      }
 
-    const seriesLength = session.seriesLength ?? DEFAULT_SERIES_LENGTH;
-    const decided = this.isSeriesDecided(seriesSessions, seriesLength);
+      session.status = GameSessionStatus.COMPLETED;
+      session.winnerId = winnerId;
+      session.completedAt = new Date();
+      await manager.save(session);
 
+      if (!session.seriesId) {
+        return {
+          seriesId: null,
+          decided: false,
+          winnerId: null,
+        };
+      }
+
+      const seriesSessions = await manager.find({
+        where: { seriesId: session.seriesId },
+      });
+      const seriesLength = session.seriesLength ?? DEFAULT_SERIES_LENGTH;
+      const decided = this.isSeriesDecided(seriesSessions, seriesLength);
+      return {
+        seriesId: session.seriesId,
+        decided,
+        winnerId: decided
+          ? this.seriesWinner(seriesSessions, seriesLength)
+          : null,
+      };
     return {
       seriesId: session.seriesId,
       decided,
-      winnerId: decided ? this.seriesWinner(seriesSessions, seriesLength) : null,
+      winnerId: decided
+        ? this.seriesWinner(seriesSessions, seriesLength)
+        : null,
     };
+
+    if (this.gameSessionRepository.manager?.transaction) {
+      return this.gameSessionRepository.manager.transaction(async (manager) =>
+        persistResult(manager.getRepository(GameSession)),
+      );
+    }
+    return persistResult(this.gameSessionRepository);
   }
 
   /** True once one player has reached the wins needed to take the series. */
@@ -460,8 +828,209 @@ export class GameSessionsService {
       [id],
     );
     if (tournamentMatch) {
-      throw new ConflictException('An active tournament session cannot be deleted');
+      throw new ConflictException(
+        'An active tournament session cannot be deleted',
+      );
     }
+
+    // Deleting the session would orphan a pot that still holds stakes.
+    const wager = await this.wagerService.getWagerBySessionId(id);
+    if (wager && !TERMINAL_WAGER_STATUSES.includes(wager.status)) {
+      throw new ConflictException(
+        `This session has a wager that is still ${wager.status}; it cannot be deleted until it is settled or refunded`,
+      );
+    }
+
+    const result = await this.gameSessionRepository.delete(id);
+    if (result.affected === 0) {
+      throw new NotFoundException(`Game session with ID "${id}" not found`);
+    }
+  }
+
+  private assertParticipant(gameSession: GameSession, user: User): void {
+    const isParticipant =
+      gameSession.player?.id === user.id || gameSession.playerTwoId === user.id;
+
+    if (!isParticipant && user.role !== Role.Admin) {
+      throw new ForbiddenException('You are not a player in this session');
+    }
+  }
+
+  /**
+   * Ranks completed sessions by the best score either player posted, so a
+   * high score from player two is not hidden behind player one's.
+   */
+  async getTopScores(
+    limit: number = 10,
+    offset: number = 0,
+    category?: GameCategory,
+  ): Promise<GameSession[]> {
+    const query = this.gameSessionRepository
+      .createQueryBuilder('session')
+      .leftJoinAndSelect('session.player', 'player')
+      .where('session.status = :status', {
+        status: GameSessionStatus.COMPLETED,
+      });
+    if (category) {
+      query.andWhere('session.category = :category', { category });
+    }
+    return query
+      .orderBy(
+        'GREATEST(COALESCE(session.score, 0), COALESCE(session.playerTwoScore, 0))',
+        'DESC',
+      )
+      .take(limit)
+      .skip(offset)
+      .getMany();
+  }
+
+  async getRecentGames(
+    userId: string,
+    limit: number = 5,
+    offset: number = 0,
+  ): Promise<GameSession[]> {
+    return this.gameSessionRepository.find({
+      where: [{ player: { id: userId } }, { playerTwoId: userId }],
+      order: { createdAt: 'DESC' },
+      take: limit,
+      skip: offset,
+      relations: ['player'],
+    });
+  }
+
+  async updateGameStatus(
+    id: string,
+    status: GameSessionStatus,
+  ): Promise<GameSession> {
+    const gameSession = await this.findOne(id);
+    gameSession.status = status;
+    return this.gameSessionRepository.save(gameSession);
+  }
+
+  async updateScore(id: string, score: number): Promise<GameSession> {
+    const gameSession = await this.findOne(id);
+    gameSession.score = score;
+    if (score > 0) {
+      gameSession.status = GameSessionStatus.COMPLETED;
+    }
+    return this.gameSessionRepository.save(gameSession);
+  }
+
+  /**
+   * Completes a wagered game session and resolves the wager.
+   *
+   * Scores decide who is paid, so this is an admin action (enforced on the
+   * route) and every call is audit-logged with who triggered it.
+   */
+  async completeWageredGame(
+    sessionId: string,
+    playerOneScore: number,
+    playerTwoScore: number,
+    triggeredBy: User,
+  ): Promise<{
+    gameSession: GameSession;
+    wagerResult?: WagerResult;
+    message: string;
+    winnerId?: string | null;
+    winnerUsername?: string | null;
+  }> {
+    const gameSession = await this.gameSessionRepository.findOne({
+      where: { id: sessionId },
+      relations: ['player', 'playerTwo'],
+    });
+
+    if (!gameSession) {
+      throw new NotFoundException(
+        `Game session with ID ${sessionId} not found`,
+      );
+    }
+    await this.gameSessionRepository.delete(id);
+  }
+
+    if (!this.isWagered(gameSession)) {
+      throw new BadRequestException('This game session does not have a wager');
+    }
+
+    if (gameSession.status === GameSessionStatus.COMPLETED) {
+      throw new BadRequestException('Game session is already completed');
+    }
+
+    // Update scores and determine winner
+    gameSession.score = playerOneScore;
+    gameSession.playerTwoScore = playerTwoScore;
+    gameSession.status = GameSessionStatus.COMPLETED;
+    gameSession.completedAt = new Date();
+
+    let wagerResult: WagerResult;
+    let message: string;
+    let winnerId: string | null = null;
+    let winnerUsername: string | null = null;
+
+    if (playerOneScore > playerTwoScore) {
+      // Player One wins
+      gameSession.winnerId = gameSession.player.id;
+      gameSession.winner = gameSession.player;
+      wagerResult = await this.wagerService.resolveWagerWithWinner(
+        sessionId,
+        gameSession.player.id,
+      );
+      winnerId = gameSession.player.id;
+      winnerUsername = sanitizeForDisplay(gameSession.player.username);
+      message = `${winnerUsername} wins! ${wagerResult.message}`;
+    } else if (playerTwoScore > playerOneScore) {
+      // Player Two wins
+      gameSession.winnerId = gameSession.playerTwoId;
+      gameSession.winner = gameSession.playerTwo;
+      wagerResult = await this.wagerService.resolveWagerWithWinner(
+        sessionId,
+        gameSession.playerTwoId,
+      );
+      winnerId = gameSession.playerTwoId;
+      winnerUsername = sanitizeForDisplay(gameSession.playerTwo?.username);
+      message = `${winnerUsername} wins! ${wagerResult.message}`;
+    } else {
+      // It's a draw
+      wagerResult = await this.wagerService.resolveWagerAsDraw(sessionId);
+      message = `It's a draw! ${wagerResult.message}`;
+    }
+
+    // A payout that could not be confirmed leaves the wager in `settling`;
+    // the session is still completed, but the caller is told the pot is not
+    // yet distributed so it can surface the reconciliation requirement.
+    if (!wagerResult.success) {
+      this.logger.warn(
+        `Settlement for session ${sessionId} did not complete: ${wagerResult.message}`,
+      );
+    }
+
+    const updatedGameSession =
+      await this.gameSessionRepository.save(gameSession);
+
+    this.auditLogger.log(
+      JSON.stringify({
+        event: 'wager.settlement',
+        sessionId,
+        triggeredBy: { id: triggeredBy.id, role: triggeredBy.role },
+        playerOneScore,
+        playerTwoScore,
+        winnerId: gameSession.winnerId ?? null,
+        success: wagerResult.success,
+        wagerStatus: wagerResult.wager?.status ?? null,
+        settlementTxHash: wagerResult.wager?.settlementTxHash ?? null,
+      }),
+    );
+
+    return {
+      gameSession: updatedGameSession,
+      wagerResult,
+      message,
+      // Structured fields alongside the human-readable message, so clients
+      // do not have to parse the winner's name back out of prose.
+      winnerId,
+      winnerUsername,
+    };
+  }
+
   /**
    * Returns the player who has clinched the series, or null while it is still
    * open. Wins are counted from completed sessions only.
@@ -531,34 +1100,16 @@ export class GameSessionsService {
       await this.jobLockService.runExclusive(INVITATION_SWEEP_LOCK, () =>
         this.expireInvitations(),
       );
-    } 
-
-    const updatedGameSession =
-      await this.gameSessionRepository.save(gameSession);
-
-    this.auditLogger.log(
-      JSON.stringify({
-        event: 'wager.settlement',
-        sessionId,
-        triggeredBy: { id: triggeredBy.id, role: triggeredBy.role },
-        playerOneScore,
-        playerTwoScore,
-        winnerId: gameSession.winnerId ?? null,
-        success: wagerResult.success,
-        wagerStatus: wagerResult.wager?.status ?? null,
-        settlementTxHash: wagerResult.wager?.settlementTxHash ?? null,
-      }),
-    );
-
-    return {
-      gameSession: updatedGameSession,
-      wagerResult,
-      message,
-      // Structured fields alongside the human-readable message, so clients
-      // do not have to parse the winner's name back out of prose.
-      winnerId,
-      winnerUsername,
-    };
+    } catch (error) {
+      this.logger.error(
+        `Failed to sweep expired invitations: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    } catch (error: unknown) {
+      const err = error instanceof Error ? error : new Error(String(error));
+      this.logger.error('Error expiring invitations', err.stack);
+    }
   }
 
   /**
@@ -636,4 +1187,3 @@ export class GameSessionsService {
     return this.wagerService.findUserWagers(userId, limit, offset);
   }
 }
-/* … truncated 13639 chars — edit only what you need near the top … */

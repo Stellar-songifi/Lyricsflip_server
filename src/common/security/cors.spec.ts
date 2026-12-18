@@ -31,6 +31,21 @@ describe('CORS origin policy', () => {
     expect(allowsWebSocketOrigin('https://other.example.com')).toBe(false);
   });
 
+  it('trims and splits comma-separated FRONTEND_URL values into an allowlist', () => {
+    process.env.FRONTEND_URL =
+      '  https://app.example.com ,, https://admin.example.com ,   ,https://docs.example.com  ';
+
+    expect(allowedOrigins()).toEqual([
+      'https://app.example.com',
+      'https://admin.example.com',
+      'https://docs.example.com',
+    ]);
+    expect(allowsWebSocketOrigin('https://app.example.com')).toBe(true);
+    expect(allowsWebSocketOrigin('https://admin.example.com')).toBe(true);
+    expect(allowsWebSocketOrigin('https://docs.example.com')).toBe(true);
+    expect(allowsWebSocketOrigin('https://other.example.com')).toBe(false);
+  });
+
   it('allows requests without Origin by default and can explicitly reject them', () => {
     delete process.env.WS_ALLOW_NO_ORIGIN;
     expect(allowsWebSocketOrigin()).toBe(true);
