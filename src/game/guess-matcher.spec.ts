@@ -89,4 +89,42 @@ describe('matchGuess', () => {
       expect(matchGuess('', 'Drake').isCorrect).toBe(false);
     });
   });
+
+  describe('non-Latin titles', () => {
+    it('accepts an exact Japanese title', () => {
+      const result = matchGuess('夜に駆ける', '夜に駆ける');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('accepts an exact Arabic title', () => {
+      const result = matchGuess('أحبك', 'أحبك');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('accepts a Japanese alias matching the canonical title', () => {
+      const result = matchGuess('夜に駆ける', '夜に駆ける (Yoru ni Kakeru)');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('accepts an Arabic alias matching the canonical title', () => {
+      const result = matchGuess('أحبك', 'أحبك (I Love You)');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('rejects a non-matching Japanese guess', () => {
+      expect(matchGuess('夜に走る', '夜に駆ける').isCorrect).toBe(false);
+    });
+
+    it('rejects a non-matching Arabic guess', () => {
+      expect(matchGuess('أكرهك', 'أحبك').isCorrect).toBe(false);
+    });
+  });
 });
