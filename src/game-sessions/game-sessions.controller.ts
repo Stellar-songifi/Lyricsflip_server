@@ -26,14 +26,10 @@ import { Roles } from '../auth/roles/roles.decorator';
 import { Role } from '../auth/roles/role.enum';
 import { GetUser } from '../auth/decorators/user.decorator';
 import { User } from '../users/entities/user.entity';
+import { WagerStatus } from '../tokens/entities/wager.entity';
 import { AuditInterceptor } from '../audit/audit.interceptor';
 import { Audited } from '../audit/decorators/audited.decorator';
-import {
-  ApiTags,
-  ApiOperation,
-  ApiResponse,
-  ApiParam,
-} from '@nestjs/swagger';
+import { ApiTags, ApiOperation, ApiResponse, ApiParam } from '@nestjs/swagger';
 
 @ApiTags('game-sessions')
 @Controller('game-sessions')
@@ -75,10 +71,11 @@ export class GameSessionsController {
   @ApiResponse({ status: 200, description: 'Top scores.' })
   @ApiResponse({ status: 400, description: 'Invalid pagination values.' })
   getTopScores(@Query() query: TopScoresQueryDto) {
-    return this.gameSessionsService.getTopScores(query.limit, query.offset, {
-      mode: query.mode,
-      category: query.category,
-    });
+    return this.gameSessionsService.getTopScores(
+      query.limit,
+      query.offset,
+      query.category,
+    );
   }
 
   @Get('my-recent')
@@ -162,11 +159,20 @@ export class GameSessionsController {
     status: 'settled' | 'settling' | 'failed';
     message: string;
   }> {
-    return await this.gameSessionsService.completeWageredGame(
+    const result = await this.gameSessionsService.completeWageredGame(
       id,
       body.playerOneScore,
       body.playerTwoScore,
+      user,
     );
+    const wagerStatus = result.wagerResult?.wager?.status;
+    const status =
+      wagerStatus === WagerStatus.SETTLING
+        ? 'settling'
+        : result.wagerResult?.success
+          ? 'settled'
+          : 'failed';
+    return { ...result, status };
   }
 
   @Post(':id/accept')
@@ -210,7 +216,8 @@ export class GameSessionsController {
   @ApiResponse({ status: 201, description: 'Rematch session created.' })
   @ApiResponse({
     status: 400,
-    description: 'The session is not finished, or the series is already decided.',
+    description:
+      'The session is not finished, or the series is already decided.',
   })
   @ApiResponse({ status: 403, description: 'Not a player in this session.' })
   rematch(
@@ -254,6 +261,34 @@ export class GameSessionsController {
       'old one, so only the fresh transaction is accepted by POST :id/stake.',
   })
   @ApiParam({ name: 'id', description: 'Game session ID' })
-  @ApiResponse({ status: 200, description: 'New unsigned stake transaction
+  @ApiResponse({ status: 200, description: 'New unsigned stake transaction.' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Not a player in this wager, already staked, or not awaiting stakes.',
+  })
+  @HttpCode(HttpStatus.OK)
+  async requestFreshStakeTransaction(
+    @Param('id') id: string,
+    @GetUser() user: User,
+  ) {
+    return this.gameSessionsService.requestFreshStakeTransaction(id, user.id);
+  }
 
-/* … truncated 1070 chars — edit only what you need near the top … */
+  @Roles(Role.Admin)
+  @Post(':id/wager/reconcile')
+  @Audited({ action: 'settlement.wager.reconcile', targetType: 'game-session' })
+  @ApiOperation({
+    summary: 'Reconcile a pending wager settlement (Admin only)',
+    description:
+      'Retries settlement for a wager left in SETTLING by a previous ' +
+      'complete-wagered call, and marks the session COMPLETED once the pot ' +
+      'has been paid out.',
+  })
+  @ApiParam({ name: 'id', description: 'Game session ID' })
+  @ApiResponse({ status: 200, description: 'Wager reconciled.' })
+  @HttpCode(HttpStatus.OK)
+  async reconcileWager(@Param('id') id: string) {
+    return this.gameSessionsService.reconcileWager(id);
+  }
+}

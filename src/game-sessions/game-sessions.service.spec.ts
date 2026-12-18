@@ -19,6 +19,7 @@ import { WagerService } from '../tokens/services/wager.service';
 import { WagerStatus } from '../tokens/entities/wager.entity';
 import { Role } from '../auth/roles/role.enum';
 import { TOKEN_SERVICE } from '../tokens/interfaces/token.interface';
+import { JobLockService } from '../jobs/job-lock.service';
 import { CreateGameSessionDto } from './dto/create-game-session.dto';
 import { toStroops } from '../stellar/amount.util';
 
@@ -149,6 +150,10 @@ describe('GameSessionsService', () => {
           provide: TOKEN_SERVICE,
           useValue: mockTokenService,
         },
+        {
+          provide: JobLockService,
+          useValue: { runExclusive: jest.fn() },
+        },
       ],
     }).compile();
 
@@ -156,7 +161,9 @@ describe('GameSessionsService', () => {
   });
 
   afterEach(() => {
-    jest.clearAllMocks();
+    // Reset, not just clear: queued mockResolvedValueOnce values and
+    // per-test implementations must not leak into the next case.
+    jest.resetAllMocks();
   });
 
   describe('create', () => {
@@ -579,7 +586,11 @@ describe('GameSessionsService', () => {
       const result = await service.getUserWagers(userId, 10, 20);
 
       expect(result).toBe(wagers);
-      expect(mockWagerService.findUserWagers).toHaveBeenCalledWith(userId, 10, 20);
+      expect(mockWagerService.findUserWagers).toHaveBeenCalledWith(
+        userId,
+        10,
+        20,
+      );
     });
   });
 
@@ -626,18 +637,6 @@ describe('GameSessionsService', () => {
       mockGameSessionRepository.findOne.mockResolvedValue({
         ...mockGameSession,
       });
-  describe('invitations', () => {
-    const invitation = (overrides: Partial<GameSession> = {}): GameSession => ({
-      ...mockGameSession,
-      status: GameSessionStatus.WAITING_FOR_PLAYER,
-      createdAt: new Date(),
-      ...overrides,
-    });
-
-    beforeEach(() => {
-      mockGameSessionRepository.save.mockImplementation((session) =>
-        Promise.resolve(session),
-      );
     });
 
     it.each([
@@ -735,9 +734,29 @@ describe('GameSessionsService', () => {
 
       await service.findAll(mockAdmin);
 
-      expect(mockGameSessionRepository.find).toHaveBeenCalledWith({
-        relations: ['player'],
-      });
+      expect(mockGameSessionRepository.find).toHaveBeenCalledWith(
+        expect.objectContaining({ relations: ['player'] }),
+      );
+      expect(mockGameSessionRepository.find).not.toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.anything() }),
+      );
+    });
+  });
+
+  describe('invitations', () => {
+    const invitation = (overrides: Partial<GameSession> = {}): GameSession => ({
+      ...mockGameSession,
+      status: GameSessionStatus.WAITING_FOR_PLAYER,
+      createdAt: new Date(),
+      ...overrides,
+    });
+
+    beforeEach(() => {
+      mockGameSessionRepository.save.mockImplementation((session) =>
+        Promise.resolve(session),
+      );
+    });
+
     it('stakes player two only when they accept', async () => {
       mockGameSessionRepository.findOne.mockResolvedValue(invitation());
       mockWagerService.acceptWager.mockResolvedValue({
@@ -817,6 +836,5 @@ describe('GameSessionsService', () => {
         'session-123',
       );
     });
-  });
   });
 });

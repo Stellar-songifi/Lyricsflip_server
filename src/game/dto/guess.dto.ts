@@ -7,7 +7,7 @@ import {
   MinLength,
 } from 'class-validator';
 import { Transform } from 'class-transformer';
-import { ApiProperty } from '@nestjs/swagger';
+import { ApiProperty, OmitType } from '@nestjs/swagger';
 
 export enum GuessType {
   ARTIST = 'artist',
@@ -16,7 +16,10 @@ export enum GuessType {
 
 export class GuessDto {
   /** The round returned by `GET /game/lyric`. */
-  @ApiProperty({ description: 'The active round id returned by the lyric endpoint', format: 'uuid' })
+  @ApiProperty({
+    description: 'The active round id returned by the lyric endpoint',
+    format: 'uuid',
+  })
   @IsUUID()
   roundId: string;
 
@@ -32,4 +35,11 @@ export class GuessDto {
   @MinLength(1)
   @MaxLength(200)
   guessValue: string;
+}
+
+/**
+ * Socket guess payload: the round comes from the server-side socket state,
+ * never from the client, so `roundId` is omitted (and stripped by whitelist).
+ */
+export class SubmitGuessDto extends OmitType(GuessDto, ['roundId'] as const) {}
 }

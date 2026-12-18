@@ -24,7 +24,7 @@ import {
 import { OnEvent } from '@nestjs/event-emitter';
 import { GameLogicService } from './game.service';
 import { RandomLyricOptionsDto } from './dto/random-lyrics-option.dto';
-import { GuessDto } from './dto/guess.dto';
+import { SubmitGuessDto } from './dto/guess.dto';
 import { SocketUser } from '../auth/auth-context.util';
 import { authenticateSocket } from '../auth/socket-auth.util';
 import { JwtService } from '@nestjs/jwt';
@@ -33,14 +33,9 @@ import { allowsWebSocketOrigin } from '../common/security/cors';
 import { RealtimeEvent } from '../realtime/realtime.events';
 import { WsRateLimiter } from '../common/websocket/ws-rate-limiter';
 import {
+  DEFAULT_WS_MAX_HTTP_BUFFER_SIZE,
   WsConnectionLimiter,
-  WS_MAX_HTTP_BUFFER_SIZE,
 } from '../common/websocket/ws-connection-limiter';
-import { registerSocketAuth } from '../realtime/socket-auth';
-import {
-  socketCorsOptions,
-  socketValidationPipe,
-} from '../realtime/socket-config';
 
 interface GameSession {
   playerId: string;
@@ -68,6 +63,18 @@ interface GameSession {
   }),
 )
 @WebSocketGateway({
+  cors: {
+    // Same allow-list as the HTTP API (FRONTEND_URL), evaluated per request.
+    origin: (
+      origin: string | undefined,
+      callback: (err: Error | null, allow?: boolean) => void,
+    ) => {
+      callback(null, allowsWebSocketOrigin(origin));
+    },
+    credentials: true,
+  },
+  // Oversized frames are dropped by the transport before they reach a handler.
+  maxHttpBufferSize: DEFAULT_WS_MAX_HTTP_BUFFER_SIZE,
   cors: socketCorsOptions,
   namespace: '/game',
 })
@@ -80,13 +87,15 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
   // independently. Authoritative round/score state lives in the database.
   private sessions = new Map<string, GameSession>();
   private readonly rateLimiter = new WsRateLimiter();
-  private readonly connectionLimiter = new WsConnectionLimiter();
+  private readonly connectionLimiter: WsConnectionLimiter;
 
   constructor(
     private readonly gameLogicService: GameLogicService,
     private readonly jwtService: JwtService,
     private readonly configService: ConfigService,
-  ) {}
+  ) {
+    this.connectionLimiter = new WsConnectionLimiter(this.configService);
+  }
 
   /**
    * Returns false (and rejects the event with a RATE_LIMITED error) if the
@@ -94,23 +103,29 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
    * processed by the handler.
    */
   private allow(client: Socket, event: string): boolean {
-    const result = this.rateLimiter.consume(client, event);
-    if (!result.allowed) {
+    if (!this.rateLimiter.consume(client, event)) {
       client.emit('error', {
         code: ErrorCode.RATE_LIMITED,
         message: `Rate limit exceeded for ${event}`,
         event,
-        retryAfterMs: result.retryAfterMs,
       });
-      this.logger.warn(
-        `Rate limited ${client.id} on ${event} (retry in ${result.retryAfterMs}ms)`,
-      );
+      this.logger.warn(`Rate limited ${client.id} on ${event}`);
       return false;
     }
     return true;
   }
 
   async handleConnection(client: Socket) {
+    let userId: string;
+    let user: SocketUser;
+    try {
+      user = await authenticateSocket(
+        client,
+        this.jwtService,
+        this.configService,
+      );
+      userId = user.id;
+    } catch (error) {
     // Authentication is handled by the shared io.use middleware, which sets
     // client.data.user/userId or rejects the handshake before we get here.
     registerSocketAuth(this.server);
@@ -125,7 +140,11 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
       return;
     }
 
-    if (!(await this.connectionLimiter.acquire(userId, client.id))) {
+    // Read by @GetUser, RolesGuard and JwtAuthGuard in handlers.
+    client.data.userId = userId;
+    client.data.user = user;
+
+    if (!(await this.connectionLimiter.acquire(userId, client.id)).allowed) {
       client.emit('error', {
         code: ErrorCode.RATE_LIMITED,
         message: 'Too many concurrent connections',
@@ -268,7 +287,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
 
   @SubscribeMessage('submitGuess')
   async handleSubmitGuess(
-    @MessageBody() guessDto: Omit<GuessDto, 'roundId'>,
+    @MessageBody() guessDto: SubmitGuessDto,
     @ConnectedSocket() client: Socket,
   ) {
     if (!this.allow(client, 'submitGuess')) return;
@@ -295,6 +314,10 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
         return;
       }
 
+      const result = await this.gameLogicService.submitGuess(
+        session.playerId,
+        roundId,
+        guessDto.guessValue,
       // Forward the validated DTO exactly once to the scoring path.
       const result = await this.gameLogicService.guessRound(
         session.playerId,
