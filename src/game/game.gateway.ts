@@ -75,6 +75,7 @@ interface GameSession {
   },
   // Oversized frames are dropped by the transport before they reach a handler.
   maxHttpBufferSize: DEFAULT_WS_MAX_HTTP_BUFFER_SIZE,
+  cors: socketCorsOptions,
   namespace: '/game',
 })
 export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
@@ -125,12 +126,14 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
       );
       userId = user.id;
     } catch (error) {
+    // Authentication is handled by the shared io.use middleware, which sets
+    // client.data.user/userId or rejects the handshake before we get here.
+    registerSocketAuth(this.server);
+    const userId: string | undefined = client.data?.userId;
+    if (!userId) {
       this.logger.warn(`Rejected unauthenticated connection: ${client.id}`);
       client.emit('error', {
-        code:
-          error instanceof DomainException
-            ? error.code
-            : ErrorCode.UNAUTHORIZED,
+        code: ErrorCode.UNAUTHORIZED,
         message: 'Unauthorized',
       });
       client.disconnect(true);
@@ -315,9 +318,27 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
         session.playerId,
         roundId,
         guessDto.guessValue,
+      // Forward the validated DTO exactly once to the scoring path.
+      const result = await this.gameLogicService.guessRound(
+        session.playerId,
+        { ...guessDto, roundId },
       );
       session.currentRoundId = undefined;
-      client.emit('guessResult', result);
+
+      // Emit the same score breakdown as the HTTP GuessResultResponse so
+      // clients can reconcile the final integer from every component.
+      client.emit('guessResult', {
+        correct: result.correct,
+        basePoints: result.basePoints,
+        speedBonus: result.speedBonus,
+        streakBonus: result.streakBonus,
+        difficultyMultiplier: result.difficultyMultiplier,
+        hintPenalty: result.hintPenalty,
+        grossPoints: result.grossPoints,
+        finalPoints: result.finalPoints,
+        timedOut: result.timedOut,
+        hintsUsed: result.hintsUsed,
+      });
     } catch (error) {
       if (error instanceof DomainException) throw error;
       this.logger.error(

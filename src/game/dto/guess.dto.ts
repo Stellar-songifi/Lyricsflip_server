@@ -29,11 +29,11 @@ export class GuessDto {
   guessType: GuessType;
 
   @ApiProperty({ description: 'Guess text', minLength: 1, maxLength: 200 })
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString()
   @IsNotEmpty()
   @MinLength(1)
   @MaxLength(200)
-  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   guessValue: string;
 }
 
@@ -42,3 +42,4 @@ export class GuessDto {
  * never from the client, so `roundId` is omitted (and stripped by whitelist).
  */
 export class SubmitGuessDto extends OmitType(GuessDto, ['roundId'] as const) {}
+}
