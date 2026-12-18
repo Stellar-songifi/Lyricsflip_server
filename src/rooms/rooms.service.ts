@@ -18,6 +18,7 @@ import { GuessLyricDto } from './dto/guess-lyric.dto';
 import { GuessType } from '../game/dto/guess.dto';
 import { matchGuess } from '../game/guess-matcher';
 import * as crypto from 'crypto';
+import { JobLockService } from '../common/locking/job-lock.service';
 import { JobLockService } from '../jobs/job-lock.service';
 
 /** Default and hard cap for the number of players allowed in a room. */
@@ -413,13 +414,28 @@ export class RoomsService {
     this.assertPlayable(room);
 
     const roundCount = room.roundCount > 0 ? room.roundCount : 1;
+    // One authoritative timestamp for this transition.
     const startedAt = new Date();
 
-    await this.roomRepository.update(room.id, {
-      status: RoomStatus.IN_PROGRESS,
-      startedAt,
-      roundCount,
-    });
+    // Single conditional transition: only the first request can move the
+    // room out of LOBBY. Concurrent starts see zero affected rows.
+    const transition = await this.roomRepository
+      .createQueryBuilder()
+      .update(Room)
+      .set({
+        status: RoomStatus.IN_PROGRESS,
+        startedAt,
+        roundCount,
+      })
+      .where('id = :id', { id: room.id })
+      .andWhere('status = :lobby', { lobby: RoomStatus.LOBBY })
+      .andWhere('"isClosed" = false')
+      .andWhere('("expiresAt" IS NULL OR "expiresAt" > :now)', { now: startedAt })
+      .execute();
+
+    if (!transition.affected || transition.affected !== 1) {
+      throw new ConflictException('Room has already started');
+    }
 
     room.status = RoomStatus.IN_PROGRESS;
     room.startedAt = startedAt;
@@ -547,6 +563,10 @@ export class RoomsService {
 
     this.assertPlayable(room);
 
+    if (!this.isAcceptingGuesses(room)) {
+      throw new BadRequestException('Room is not accepting guesses');
+    }
+
     const roomUser = await this.roomUserRepository.findOne({
       where: { roomId, userId },
     });
@@ -555,30 +575,51 @@ export class RoomsService {
       throw new NotFoundException('User has not joined this room');
     }
 
-    // Atomically claim the guess. Only one concurrent request can flip
-    // hasGuessed from false to true; the loser sees zero affected rows.
-    const claim = await this.roomUserRepository
-      .createQueryBuilder()
-      .update(RoomUser)
-      .set({ hasGuessed: true, guessedAt: () => 'now()' })
-      .where('id = :id AND "hasGuessed" = false', { id: roomUser.id })
-      .execute();
-
-    if (!claim.affected || claim.affected !== 1) {
-      // Already guessed (or lost the race). Do not reveal the answer.
-      throw new ConflictException('You have already guessed in this room');
-    }
-
+    // Compute the result before claiming so a failure never strands the
+    // participant with hasGuessed = true and a default score.
     const lyric = room.lyric;
     const guessType = guessDto.guessType ?? GuessType.SONG_TITLE;
     const guess = guessDto.guess;
 
     const matchResult = matchGuess(guess, lyric, guessType);
-    const isCorrect = typeof matchResult === "boolean" ? matchResult : matchResult.isCorrect;
-    const score = isCorrect ? (matchResult.points ?? this.calculateScore(lyric, guessType)) : 0;
+    const isCorrect =
+      typeof matchResult === 'boolean' ? matchResult : matchResult.isCorrect;
+    const score = isCorrect
+      ? (matchResult.points ?? this.calculateScore(lyric, guessType))
+      : 0;
 
-    // Persist the score now that the guess is claimed.
-    await this.roomUserRepository.update(roomUser.id, { score });
+    // Atomically claim the guess and persist the score in one statement.
+    // The claim is guarded on hasGuessed = false and on the room still
+    // accepting guesses, so lobby/closed/expired rooms never flip the flag
+    // and only one concurrent request can win.
+    const now = new Date();
+    const claim = await this.roomUserRepository
+      .createQueryBuilder()
+      .update(RoomUser)
+      .set({ hasGuessed: true, guessedAt: now, score })
+      .where('id = :id', { id: roomUser.id })
+      .andWhere('"hasGuessed" = false')
+      .andWhere(
+        `EXISTS (
+          SELECT 1 FROM rooms r
+          WHERE r.id = :roomId
+            AND r.status = :inProgress
+            AND r."isClosed" = false
+            AND (r."expiresAt" IS NULL OR r."expiresAt" > :now)
+        )`,
+        {
+          roomId: room.id,
+          inProgress: RoomStatus.IN_PROGRESS,
+          now,
+        },
+      )
+      .execute();
+
+    if (!claim.affected || claim.affected !== 1) {
+      // Already guessed, lost the race, or the room is no longer accepting
+      // guesses. Do not reveal the answer.
+      throw new ConflictException('You have already guessed in this room');
+    }
 
     return {
       roomId: room.id,
@@ -618,6 +659,23 @@ export class RoomsService {
       hasGuessed: roomUser.hasGuessed,
       score: roomUser.score,
     };
+  }
+
+  /**
+   * Single state predicate for whether a room can accept answers.
+   * Requires an active (in-progress) room that is neither closed nor expired.
+   */
+  private isAcceptingGuesses(room: Room): boolean {
+    if (room.status !== RoomStatus.IN_PROGRESS) {
+      return false;
+    }
+    if (room.isClosed) {
+      return false;
+    }
+    if (room.expiresAt && room.expiresAt.getTime() <= Date.now()) {
+      return false;
+    }
+    return true;
   }
 
   private assertPlayable(room: Room): void {
