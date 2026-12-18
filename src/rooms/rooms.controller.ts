@@ -58,6 +58,19 @@ export class RoomsController {
     return this.roomsService.joinByCode(code, userId);
   }
 
+  @Post(':roomId/leave')
+  @ApiOperation({ summary: 'Leave a room; the oldest remaining member becomes host' })
+  @ApiParam({ name: 'roomId', description: 'Room identifier' })
+  @ApiResponse({ status: 200, description: 'Left the room.' })
+  @ApiResponse({ status: 404, description: 'Room or membership not found.' })
+  @ApiResponse({ status: 409, description: 'The room is not a lobby.' })
+  leave(
+    @Param('roomId') roomId: string,
+    @GetUser('id') userId: string,
+  ) {
+    return this.roomsService.leave(roomId, userId);
+  }
+
   @Post(':roomId/start')
   @ApiOperation({ summary: 'Start a room (host only)' })
   @ApiParam({ name: 'roomId', description: 'Room identifier' })

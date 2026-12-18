@@ -22,12 +22,17 @@ const LEADING_ARTICLES = /^(the|a|an)\s+/;
 /**
  * Normalise an answer for comparison.
  *
- * - NFKD decomposition, then strip combining diacritics so `Beyoncé`,
- *   `Beyonce` and `BEYONCÉ` all collapse to `beyonce`.
+ * Accents policy: NFKD decomposition followed by stripping of combining
+ * diacritical marks (U+0300–U+036F) so Latin diacritics fold, e.g.
+ * `Beyoncé`, `Beyonce` and `BEYONCÉ` all collapse to `beyonce`.
+ *
  * - `&` becomes `and`.
  * - `feat.` / `ft.` (and their variants) are removed.
- * - Leading articles (`the`, `a`, `an`) are dropped.
- * - Punctuation is removed and whitespace collapsed.
+ * - Leading Latin articles (`the`, `a`, `an`) are dropped.
+ * - Any character that is not a Unicode letter, number or whitespace is
+ *   replaced with a space, so non-Latin scripts (Japanese, Arabic, …) are
+ *   preserved rather than discarded.
+ * - Whitespace is collapsed.
  */
 export function normalizeAnswer(value: string | null | undefined): string {
   if (!value) {
@@ -42,8 +47,9 @@ export function normalizeAnswer(value: string | null | undefined): string {
     .replace(/&/g, ' and ')
     // Remove "feat." / "ft." and everything that follows it.
     .replace(/\b(feat|ft|featuring)\b\.?.*$/g, ' ')
-    // Replace any remaining non-alphanumeric characters with a space.
-    .replace(/[^a-z0-9\s]/g, ' ')
+    // Replace any remaining non-alphanumeric characters with a space,
+    // keeping Unicode letters and numbers so non-Latin scripts survive.
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 

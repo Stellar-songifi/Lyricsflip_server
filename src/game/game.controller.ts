@@ -245,16 +245,17 @@ export class GameController {
   @Post('guess')
   @HttpCode(HttpStatus.OK)
   async checkGuess(
-    @Body(new ValidationPipe()) guessDto: GuessDto,
+    @Body(
+      new ValidationPipe({
+        transform: true,
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      }),
+    )
+    guessDto: GuessDto,
     @GetUser() user: User,
   ): Promise<GuessResultResponse> {
     this.logger.log(`Checking guess for round ${guessDto.roundId}`);
-
-    // Validate the guess
-    const validation = this.gameLogicService.validateGuess(guessDto.guessValue);
-    if (!validation.isValid) {
-      throw new BadRequestException(validation.reason);
-    }
 
     try {
       // The answer is only revealed here, after guessRound has closed the
@@ -269,6 +270,12 @@ export class GameController {
         speedBonus: result.speedBonus ?? 0,
         timedOut: result.timedOut ?? false,
         hintsUsed: result.hintsUsed ?? 0,
+        basePoints: result.basePoints,
+        hintPenalty: result.hintPenalty,
+        difficultyMultiplier: result.difficultyMultiplier,
+        difficulty: result.difficulty,
+        timeBonus: result.timeBonus,
+        finalScore: result.finalScore,
       };
     } catch (error) {
       this.logger.error('Error checking guess', error.stack);
@@ -307,6 +314,31 @@ export class GameController {
     @GetUser() user: User,
   ): Promise<RoundHintResponse> {
     return this.gameLogicService.useHint(user.id, roundId);
+  }
+
+  /**
+   * GET /game/rounds/:id/result - Read the committed result of a finished round.
+   * Read-only: repeated reads never mutate progression or emit events.
+   */
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Get the committed result of a finished round',
+    description:
+      'Returns the stored score breakdown for a finished round owned by the ' +
+      'authenticated player, including timeout outcomes. Safe to call ' +
+      'repeatedly; it never mutates progression or emits events.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The committed round result.',
+    type: Object,
+  })
+  @Get('rounds/:id/result')
+  async getRoundResult(
+    @Param('id', ParseUUIDPipe) roundId: string,
+    @GetUser() user: User,
+  ): Promise<GuessResultResponse> {
+    return this.gameLogicService.getRoundResult(user.id, roundId);
   }
 
   /**

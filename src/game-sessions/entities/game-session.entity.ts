@@ -6,6 +6,7 @@ import {
   CreateDateColumn,
   UpdateDateColumn,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
 
@@ -31,6 +32,11 @@ export enum GameMode {
 }
 
 @Entity('game_sessions')
+@Index(
+  'UQ_game_sessions_pending_continuation',
+  ['previousMatchId'],
+  { unique: true, where: "\"status\" = 'waiting_for_player'" },
+)
 export class GameSession {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -94,6 +100,14 @@ export class GameSession {
   @Column({ type: 'bigint', nullable: true })
   wagerStroops: string | null;
 
+  /** Shared by every game of a best-of-N series; null for a one-off game. */
+  @Column({ type: 'uuid', nullable: true })
+  seriesId: string | null;
+
+  /** Games in the series (3 or 5); null for a one-off game. */
+  @Column({ type: 'int', nullable: true })
+  seriesLength: number | null;
+
   // Whether this session has an active wager
   @Column({ type: 'boolean', default: false })
   hasWager: boolean;
@@ -106,4 +120,16 @@ export class GameSession {
 
   @Column({ type: 'timestamptz', nullable: true })
   completedAt: Date;
+
+  @Column({ type: 'uuid', nullable: true })
+  seriesId: string | null;
+
+  @Column({ type: 'int', nullable: true })
+  seriesLength: number | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  previousMatchId: string | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  successorId: string | null;
 }

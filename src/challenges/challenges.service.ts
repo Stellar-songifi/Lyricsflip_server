@@ -1,4 +1,3 @@
-import { ConfigService } from '@nestjs/config';
 import {
   BadRequestException,
   ConflictException,
@@ -47,6 +46,7 @@ export function utcDayCutoff(date: string): Date {
  * when unset, which still prevents offline prediction.
  */
 const FALLBACK_SALT = `fallback-${Math.random().toString(36).slice(2)}`;
+const DEV_SALT = 'dev-salt';
 
 export interface DailyLyric {
   /** The server-issued round id the client must pass back when guessing. */
@@ -71,6 +71,8 @@ export interface DailyChallengeView {
   lyrics: DailyLyric[];
   attempted: number;
   total: number;
+  /** True when no active lyrics remain for the day (catalogue withdrawn). */
+  unavailable: boolean;
 }
 
 export interface DailyGuessResult {
@@ -109,24 +111,25 @@ export class ChallengesService {
     private readonly xpService: XpLevelService,
     private readonly events: EventEmitter2,
     @Optional() private readonly config?: ConfigService,
-    private readonly configService: ConfigService,
   ) {}
 
   /**
    * Server secret mixed into the daily seed so future sets cannot be predicted
    * from the public lyric ids alone. Required in production; a short default
    * is used in development/test so the app starts without configuration.
+   * This is the single authoritative salt expression for daily selection.
    */
   private get dailyChallengeSalt(): string {
-    const salt = this.configService.get<string>('DAILY_CHALLENGE_SALT');
+    const config = this.config ?? new ConfigService();
+    const salt = config.get<string>('DAILY_CHALLENGE_SALT');
     if (!salt) {
-      if (this.configService.get<string>('NODE_ENV') === 'production') {
+      if (config.get<string>('NODE_ENV') === 'production') {
         // env.validation.ts already rejects this at boot, but guard again.
         throw new InternalServerErrorException(
           'DAILY_CHALLENGE_SALT must be set in production',
         );
       }
-      return 'dev-salt';
+      return DEV_SALT;
     }
     return salt;
   }
@@ -154,15 +157,21 @@ export class ChallengesService {
         );
       }
 
+      // Canonicalize the candidate pool so shuffled input ids always produce
+      // the same ordered set for a fixed seed.
+      const candidateIds = pool
+        .map((lyric) => lyric.id)
+        .sort((a, b) => a - b);
+
       const lyricIds = pickDeterministic(
-        pool.map((lyric) => lyric.id),
+        candidateIds,
         GAME_CONSTANTS.LIMITS.DAILY_CHALLENGE_SIZE,
-        `${date}:${this.config?.get<string>('DAILY_CHALLENGE_SALT') ?? FALLBACK_SALT}`,
         `${date}:${this.dailyChallengeSalt}`,
       );
 
       // A concurrent request may have stored the day's set first; ignore the
-      // conflict and read back whichever row won.
+      // conflict and read back whichever row won so every worker converges on
+      // the same authoritative row for the date.
       await this.challengeRepository
         .createQueryBuilder()
         .insert()
@@ -210,18 +219,25 @@ export class ChallengesService {
     const missing = lyricIds.filter((id) => !byLyric.has(id));
     for (const lyricId of missing) {
       try {
-        const issued = await this.gameService.issueRound(userId, lyricId, undefined, date);
+        const issued = await this.gameService.issueRound(
+          userId,
+          lyricId,
+          undefined,
+          date,
+        );
         byLyric.set(lyricId, issued);
       } catch (err) {
         const code = (err as { code?: string }).code;
         if (code === UNIQUE_VIOLATION) {
-          // A concurrent request won the race; load the round it created.
-          const existing = await this.roundRepository.findOne({
+          // A concurrent request won the race; reload the winning row so all
+          // callers converge on the same round id and issuedAt timestamp.
+          const winner = await this.roundRepository.findOne({
             where: { userId, dailyDate: date, lyricId },
           });
-          if (existing) {
-            byLyric.set(lyricId, existing);
+          if (!winner) {
+            throw err;
           }
+          byLyric.set(lyricId, winner);
         } else {
           throw err;
         }
@@ -232,23 +248,33 @@ export class ChallengesService {
   }
 
   /**
-   * The subset of the day's fixed lyric ids that are still active (playable).
+   * The single eligibility projection shared by every daily read.
    *
    * The day's set stays fixed in `daily_challenges.lyricIds`, but if an admin
    * deactivates one of those lyrics mid-day it can no longer be guessed.
-   * To keep the challenge completable both `total` and the completion check
-   * are computed from the still-active ids only.
+   * Progress, completion and share totals are all derived from this projection
+   * so their denominators always agree. Attempts on withdrawn lyrics are
+   * excluded from both the numerator and the denominator.
    */
-  private async getActiveDailyLyricIds(lyricIds: number[]): Promise<number[]> {
+  private async getEligibleDailyLyrics(
+    lyricIds: number[],
+  ): Promise<Lyrics[]> {
     if (lyricIds.length === 0) return [];
 
     const active = await this.lyricsRepository.find({
       where: { id: In(lyricIds), isActive: true },
-      select: ['id'],
     });
-    const activeSet = new Set(active.map((lyric) => lyric.id));
+    const byId = new Map(active.map((lyric) => [lyric.id, lyric]));
 
-    return lyricIds.filter((id) => activeSet.has(id));
+    return lyricIds
+      .map((id) => byId.get(id))
+      .filter((lyric): lyric is Lyrics => lyric !== undefined);
+  }
+
+  /** The subset of the day's fixed lyric ids that are still active (playable). */
+  private async getActiveDailyLyricIds(lyricIds: number[]): Promise<number[]> {
+    const eligible = await this.getEligibleDailyLyrics(lyricIds);
+    return eligible.map((lyric) => lyric.id);
   }
 
   /**
@@ -258,19 +284,28 @@ export class ChallengesService {
   async getDaily(userId: string): Promise<DailyChallengeView> {
     const date = utcDay();
     const lyricIds = await this.getDailyLyricIds(date);
+    const eligible = await this.getEligibleDailyLyrics(lyricIds);
+    const eligibleIds = eligible.map((lyric) => lyric.id);
 
-    const [lyrics, attempts, roundsByLyric] = await Promise.all([
-      this.lyricsRepository.find({
-        where: { id: In(lyricIds), isActive: true },
-      }),
+    if (eligibleIds.length === 0) {
+      return {
+        date,
+        lyrics: [],
+        attempted: 0,
+        total: 0,
+        unavailable: true,
+      };
+    }
+
+    const [attempts, roundsByLyric] = await Promise.all([
       this.attemptRepository.find({ where: { userId, challengeDate: date } }),
-      this.getOrIssueRounds(userId, date, lyricIds),
+      this.getOrIssueRounds(userId, date, eligibleIds),
     ]);
 
-    const byId = new Map(lyrics.map((lyric) => [lyric.id, lyric]));
+    const byId = new Map(eligible.map((lyric) => [lyric.id, lyric]));
     const attemptByLyric = new Map(attempts.map((a) => [a.lyricId, a]));
 
-    const view: DailyLyric[] = lyricIds
+    const view: DailyLyric[] = eligibleIds
       .filter((id) => byId.has(id) && roundsByLyric.has(id))
       .map((id) => {
         const lyric = byId.get(id)!;
@@ -291,17 +326,26 @@ export class ChallengesService {
         };
       });
 
+    const attempted = eligibleIds.filter((id) => attemptByLyric.has(id)).length;
+
     return {
       date,
       lyrics: view,
-      attempted: attempts.length,
-      total: view.length,
+      attempted,
+      total: eligibleIds.length,
+      unavailable: false,
     };
   }
 
   async getShare(userId: string): Promise<string> {
     const date = utcDay();
     const lyricIds = await this.getDailyLyricIds(date);
+    const eligibleIds = await this.getActiveDailyLyricIds(lyricIds);
+
+    if (eligibleIds.length === 0) {
+      return `Lyricsflip Daily · unavailable`;
+    }
+
     const [attempts, firstDay] = await Promise.all([
       this.attemptRepository.find({ where: { userId, challengeDate: date } }),
       this.challengeRepository.findOne({
@@ -312,11 +356,18 @@ export class ChallengesService {
     ]);
     const dayNumber =
       1 + (Date.parse(date) - Date.parse(firstDay?.date ?? date)) / 86_400_000;
-    const byLyric = new Map(
-      attempts.map((attempt) => [attempt.lyricId, attempt]),
+    const eligibleSet = new Set(eligibleIds);
+    const eligibleAttempts = attempts.filter((attempt) =>
+      eligibleSet.has(attempt.lyricId),
     );
-    const score = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
-    const grid = lyricIds.map((id) => {
+    const byLyric = new Map(
+      eligibleAttempts.map((attempt) => [attempt.lyricId, attempt]),
+    );
+    const score = eligibleAttempts.reduce(
+      (sum, attempt) => sum + attempt.points,
+      0,
+    );
+    const grid = eligibleIds.map((id) => {
       const attempt = byLyric.get(id);
       if (!attempt) return '⬜';
       return attempt.isCorrect ? '🟩' : '🟥';
@@ -358,6 +409,7 @@ ${grid.join('')}`;
     ) {
       throw new BadRequestException('Invalid guess length');
     }
+
     if (!lyricIds.includes(round.lyricId)) {
       throw new NotFoundException(
         "That lyric is not part of today's challenge",
@@ -367,7 +419,13 @@ ${grid.join('')}`;
     // Delegate scoring and window enforcement entirely to the game service.
     // guessRound measures elapsed time against game_rounds.issuedAt, which was
     // set by the server when the round was issued — the client cannot influence
-    // the timer.
+    // the timer. Round closure and attempt insertion share one transaction so
+    // a failure in the second step cannot consume a question without updating
+    // the board.
+    let result: Awaited<ReturnType<GameLogicService['guessRound']>>;
+    let points = 0;
+    // the timer. It also applies the stored aliases for the selected answer
+    // type, so daily scoring matches solo play.
     const result = await this.gameService.guessRound(userId, {
       roundId: dto.roundId,
       guessType: dto.guessType,
@@ -386,6 +444,20 @@ ${grid.join('')}`;
     try {
       const outcome = await this.attemptRepository.manager.transaction(
         async (manager) => {
+          result = await this.gameService.guessRound(
+            userId,
+            {
+              roundId: dto.roundId,
+              guessType: dto.guessType,
+              guessValue,
+            },
+            manager,
+          );
+
+          // Forward the scored timeout and points into daily storage: a late
+          // guess records zero with the configured window.
+          points = result.timedOut ? 0 : (result.points ?? 0);
+
           const updated = await manager
             .createQueryBuilder()
             .update(User)
@@ -468,18 +540,39 @@ ${grid.join('')}`;
       this.events.emit('user.daily_streak', { userId, bestDailyStreak });
     }
 
+    if (result!.isCorrect && !result!.timedOut) {
     if (result.isCorrect && withinWindow) {
       await this.xpService.handleCorrectGuess(userId);
     }
 
     if (completionAttempts) {
       this.announceCompletion(userId, date, completionAttempts);
+    const [attempts, activeLyricIds] = await Promise.all([
+      this.attemptRepository.find({
+        where: { userId, challengeDate: date },
+      }),
+      this.getActiveDailyLyricIds(lyricIds),
+    ]);
+
+    const activeSet = new Set(activeLyricIds);
+    const eligibleAttempts = attempts.filter((attempt) =>
+      activeSet.has(attempt.lyricId),
+    );
+
+    const completed =
+      activeLyricIds.length > 0 &&
+      activeLyricIds.every((id) =>
+        eligibleAttempts.some((attempt) => attempt.lyricId === id),
+      );
+
+    if (completed) {
+      this.announceCompletion(userId, date, eligibleAttempts);
     }
 
     return {
-      isCorrect: result.isCorrect,
-      correctAnswer: result.correctAnswer,
-      explanation: result.explanation ?? '',
+      isCorrect: result!.isCorrect,
+      correctAnswer: result!.correctAnswer,
+      explanation: result!.explanation ?? '',
       points,
       completed,
     };
@@ -512,6 +605,7 @@ ${grid.join('')}`;
    * rank (standard competition ranking); the deterministic order only decides
    * where they appear in the page.
    */
+  /** Today's (or another day's) ranking by points, then correct answers. */
   async getLeaderboard(
     date: string = utcDay(),
   ): Promise<DailyLeaderboardEntry[]> {
@@ -570,6 +664,10 @@ ${grid.join('')}`;
     const correct = attempts.filter((attempt) => attempt.isCorrect).length;
     const points = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
 
+    const points = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
+
+    const points = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
+
     const payload = {
       userId,
       challengeDate: date,
@@ -589,6 +687,10 @@ ${grid.join('')}`;
       streakCount: correct,
       timestamp: new Date(),
       message: `You completed the daily challenge for ${date}!`;
+      challengeName: string;
+      streakCount: number;
+      timestamp: Date;
+      message: string;
     };
 
     this.events.emit('user.completed_challenge', payload);

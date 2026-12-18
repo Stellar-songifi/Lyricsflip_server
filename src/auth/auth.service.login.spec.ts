@@ -7,6 +7,7 @@ import {
   AuthTokenService,
   INACTIVE_USER_MESSAGE,
 } from './services/auth-token.service';
+import { StellarAuthService } from './services/stellar-auth.service';
 import { Role } from './roles/role.enum';
 import { User } from '../users/entities/user.entity';
 
@@ -16,6 +17,7 @@ describe('AuthService login and signup', () => {
 
   let jwtService: { sign: jest.Mock };
   let tokens: AuthTokenService;
+  let stellarAuth: StellarAuthService;
   let queryBuilder: {
     addSelect: jest.Mock;
     where: jest.Mock;
@@ -48,6 +50,10 @@ describe('AuthService login and signup', () => {
   beforeEach(() => {
     jwtService = { sign: jest.fn().mockReturnValue('signed.jwt.token') };
     tokens = new AuthTokenService(jwtService as unknown as JwtService);
+    stellarAuth = new StellarAuthService(
+      userRepository as unknown as Repository<User>,
+      tokens,
+    );
 
     queryBuilder = {
       addSelect: jest.fn().mockReturnThis(),
@@ -64,6 +70,7 @@ describe('AuthService login and signup', () => {
     service = new AuthService(
       userRepository as unknown as Repository<User>,
       tokens,
+      stellarAuth,
     );
   });
 
@@ -148,6 +155,34 @@ describe('AuthService login and signup', () => {
     await service.login({ email: 'player@example.com', password });
 
     expect(issueToken).toHaveBeenCalledTimes(1);
+  });
+
+  describe('wallet login', () => {
+    it('delegates to the concrete StellarAuthService provider', async () => {
+      const walletLogin = jest
+        .spyOn(stellarAuth, 'loginWithWallet')
+        .mockResolvedValue({
+          accessToken: 'signed.jwt.token',
+          user: {
+            id: 'user-1',
+            email: 'player@example.com',
+            username: 'player',
+            role: Role.User,
+          },
+        });
+
+      const result = await service.loginWithWallet({
+        publicKey: 'GABC123',
+        signature: 'sig',
+      });
+
+      expect(walletLogin).toHaveBeenCalledTimes(1);
+      expect(walletLogin).toHaveBeenCalledWith({
+        publicKey: 'GABC123',
+        signature: 'sig',
+      });
+      expect(result.accessToken).toBe('signed.jwt.token');
+    });
   });
 });
 
