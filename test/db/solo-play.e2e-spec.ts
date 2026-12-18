@@ -99,4 +99,50 @@ describe('Solo play (e2e, real Postgres)', () => {
     const entries = Array.isArray(res.body) ? res.body : res.body.entries ?? res.body.data;
     expect(Array.isArray(entries)).toBe(true);
   });
+
+  it('returns matching round IDs and issued times for parallel daily opens', async () => {
+    const responses = await Promise.all(
+      Array.from({ length: 5 }, () =>
+        request(app.getHttpServer())
+          .get('/challenges/daily')
+          .set(auth())
+          .expect(200),
+      ),
+    );
+
+    const roundIds = responses.map(
+      (res) => res.body.roundId ?? res.body.round_id ?? res.body.id,
+    );
+    const issuedTimes = responses.map(
+      (res) => res.body.issuedAt ?? res.body.issued_at ?? res.body.createdAt,
+    );
+
+    expect(new Set(roundIds).size).toBe(1);
+    expect(new Set(issuedTimes).size).toBe(1);
+  });
+
+  it('allows solo rounds with a null daily date to be issued repeatedly', async () => {
+    const first = await request(app.getHttpServer())
+      .get('/game/lyric')
+      .set(auth())
+      .expect(200);
+
+    const second = await request(app.getHttpServer())
+      .get('/game/lyric')
+      .set(auth())
+      .expect(200);
+
+    const firstId = first.body.roundId ?? first.body.round_id ?? first.body.id;
+    const secondId = second.body.roundId ?? second.body.round_id ?? second.body.id;
+
+    expect(firstId).toBeDefined();
+    expect(secondId).toBeDefined();
+    expect(firstId).not.toBe(secondId);
+
+    const rows = await dataSource.query(
+      'SELECT id, daily_date FROM rounds WHERE user_id = $1 AND daily_date IS NULL',
+      [userId],
+    );
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+  });
 });

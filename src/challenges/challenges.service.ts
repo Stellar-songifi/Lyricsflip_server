@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   Optional,
@@ -50,6 +51,8 @@ export interface DailyChallengeView {
   lyrics: DailyLyric[];
   attempted: number;
   total: number;
+  /** True when no active lyrics remain for the day (catalogue withdrawn). */
+  unavailable: boolean;
 }
 
 export interface DailyGuessResult {
@@ -187,18 +190,25 @@ export class ChallengesService {
     const missing = lyricIds.filter((id) => !byLyric.has(id));
     for (const lyricId of missing) {
       try {
-        const issued = await this.gameService.issueRound(userId, lyricId, undefined, date);
+        const issued = await this.gameService.issueRound(
+          userId,
+          lyricId,
+          undefined,
+          date,
+        );
         byLyric.set(lyricId, issued);
       } catch (err) {
         const code = (err as { code?: string }).code;
         if (code === UNIQUE_VIOLATION) {
-          // A concurrent request won the race; load the round it created.
-          const existing = await this.roundRepository.findOne({
+          // A concurrent request won the race; reload the winning row so all
+          // callers converge on the same round id and issuedAt timestamp.
+          const winner = await this.roundRepository.findOne({
             where: { userId, dailyDate: date, lyricId },
           });
-          if (existing) {
-            byLyric.set(lyricId, existing);
+          if (!winner) {
+            throw err;
           }
+          byLyric.set(lyricId, winner);
         } else {
           throw err;
         }
@@ -209,23 +219,33 @@ export class ChallengesService {
   }
 
   /**
-   * The subset of the day's fixed lyric ids that are still active (playable).
+   * The single eligibility projection shared by every daily read.
    *
    * The day's set stays fixed in `daily_challenges.lyricIds`, but if an admin
    * deactivates one of those lyrics mid-day it can no longer be guessed.
-   * To keep the challenge completable both `total` and the completion check
-   * are computed from the still-active ids only.
+   * Progress, completion and share totals are all derived from this projection
+   * so their denominators always agree. Attempts on withdrawn lyrics are
+   * excluded from both the numerator and the denominator.
    */
-  private async getActiveDailyLyricIds(lyricIds: number[]): Promise<number[]> {
+  private async getEligibleDailyLyrics(
+    lyricIds: number[],
+  ): Promise<Lyrics[]> {
     if (lyricIds.length === 0) return [];
 
     const active = await this.lyricsRepository.find({
       where: { id: In(lyricIds), isActive: true },
-      select: ['id'],
     });
-    const activeSet = new Set(active.map((lyric) => lyric.id));
+    const byId = new Map(active.map((lyric) => [lyric.id, lyric]));
 
-    return lyricIds.filter((id) => activeSet.has(id));
+    return lyricIds
+      .map((id) => byId.get(id))
+      .filter((lyric): lyric is Lyrics => lyric !== undefined);
+  }
+
+  /** The subset of the day's fixed lyric ids that are still active (playable). */
+  private async getActiveDailyLyricIds(lyricIds: number[]): Promise<number[]> {
+    const eligible = await this.getEligibleDailyLyrics(lyricIds);
+    return eligible.map((lyric) => lyric.id);
   }
 
   /**
@@ -235,19 +255,28 @@ export class ChallengesService {
   async getDaily(userId: string): Promise<DailyChallengeView> {
     const date = utcDay();
     const lyricIds = await this.getDailyLyricIds(date);
+    const eligible = await this.getEligibleDailyLyrics(lyricIds);
+    const eligibleIds = eligible.map((lyric) => lyric.id);
 
-    const [lyrics, attempts, roundsByLyric] = await Promise.all([
-      this.lyricsRepository.find({
-        where: { id: In(lyricIds), isActive: true },
-      }),
+    if (eligibleIds.length === 0) {
+      return {
+        date,
+        lyrics: [],
+        attempted: 0,
+        total: 0,
+        unavailable: true,
+      };
+    }
+
+    const [attempts, roundsByLyric] = await Promise.all([
       this.attemptRepository.find({ where: { userId, challengeDate: date } }),
-      this.getOrIssueRounds(userId, date, lyricIds),
+      this.getOrIssueRounds(userId, date, eligibleIds),
     ]);
 
-    const byId = new Map(lyrics.map((lyric) => [lyric.id, lyric]));
+    const byId = new Map(eligible.map((lyric) => [lyric.id, lyric]));
     const attemptByLyric = new Map(attempts.map((a) => [a.lyricId, a]));
 
-    const view: DailyLyric[] = lyricIds
+    const view: DailyLyric[] = eligibleIds
       .filter((id) => byId.has(id) && roundsByLyric.has(id))
       .map((id) => {
         const lyric = byId.get(id)!;
@@ -267,17 +296,26 @@ export class ChallengesService {
         };
       });
 
+    const attempted = eligibleIds.filter((id) => attemptByLyric.has(id)).length;
+
     return {
       date,
       lyrics: view,
-      attempted: attempts.length,
-      total: view.length,
+      attempted,
+      total: eligibleIds.length,
+      unavailable: false,
     };
   }
 
   async getShare(userId: string): Promise<string> {
     const date = utcDay();
     const lyricIds = await this.getDailyLyricIds(date);
+    const eligibleIds = await this.getActiveDailyLyricIds(lyricIds);
+
+    if (eligibleIds.length === 0) {
+      return `Lyricsflip Daily · unavailable`;
+    }
+
     const [attempts, firstDay] = await Promise.all([
       this.attemptRepository.find({ where: { userId, challengeDate: date } }),
       this.challengeRepository.findOne({
@@ -288,11 +326,18 @@ export class ChallengesService {
     ]);
     const dayNumber =
       1 + (Date.parse(date) - Date.parse(firstDay?.date ?? date)) / 86_400_000;
-    const byLyric = new Map(
-      attempts.map((attempt) => [attempt.lyricId, attempt]),
+    const eligibleSet = new Set(eligibleIds);
+    const eligibleAttempts = attempts.filter((attempt) =>
+      eligibleSet.has(attempt.lyricId),
     );
-    const score = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
-    const grid = lyricIds.map((id) => {
+    const byLyric = new Map(
+      eligibleAttempts.map((attempt) => [attempt.lyricId, attempt]),
+    );
+    const score = eligibleAttempts.reduce(
+      (sum, attempt) => sum + attempt.points,
+      0,
+    );
+    const grid = eligibleIds.map((id) => {
       const attempt = byLyric.get(id);
       if (!attempt) return '⬜';
       return attempt.isCorrect ? '🟩' : '🟥';
@@ -331,6 +376,7 @@ ${grid.join('')}`;
       guessValue.length > GAME_CONSTANTS.LIMITS.MAX_GUESS_LENGTH
     ) {
       throw new BadRequestException('Invalid guess length');
+    }
     if (!lyricIds.includes(round.lyricId)) {
       throw new NotFoundException(
         "That lyric is not part of today's challenge",
@@ -351,7 +397,6 @@ ${grid.join('')}`;
     // window has elapsed scores 0 regardless of correctness.
     const withinWindow = this.isWithinAnswerWindow(dto);
     const points = withinWindow ? (result.points ?? 0) : 0;
-    const points = result.points ?? 0;
 
     let bestDailyStreak: number | undefined;
     try {
@@ -382,7 +427,7 @@ ${grid.join('')}`;
           await manager.insert(DailyChallengeAttempt, {
             userId,
             challengeDate: date,
-            lyricId: dto.lyricId,
+            lyricId: round.lyricId,
             guessType: dto.guessType,
             isCorrect: result.isCorrect,
             points,
@@ -392,14 +437,6 @@ ${grid.join('')}`;
             ?.bestDailyStreak;
         },
       );
-      await this.attemptRepository.insert({
-        userId,
-        challengeDate: date,
-        lyricId: round.lyricId,
-        guessType: dto.guessType,
-        isCorrect: result.isCorrect,
-        points,
-      });
     } catch (error) {
       if ((error as { code?: string }).code === UNIQUE_VIOLATION) {
         throw new ConflictException(
@@ -414,7 +451,6 @@ ${grid.join('')}`;
     }
 
     if (result.isCorrect && withinWindow) {
-    if (result.isCorrect && !result.timedOut) {
       await this.xpService.handleCorrectGuess(userId);
     }
 
@@ -425,14 +461,19 @@ ${grid.join('')}`;
       this.getActiveDailyLyricIds(lyricIds),
     ]);
 
+    const activeSet = new Set(activeLyricIds);
+    const eligibleAttempts = attempts.filter((attempt) =>
+      activeSet.has(attempt.lyricId),
+    );
+
     const completed =
       activeLyricIds.length > 0 &&
       activeLyricIds.every((id) =>
-        attempts.some((attempt) => attempt.lyricId === id),
+        eligibleAttempts.some((attempt) => attempt.lyricId === id),
       );
 
     if (completed) {
-      this.announceCompletion(userId, date, attempts);
+      this.announceCompletion(userId, date, eligibleAttempts);
     }
 
     return {
@@ -504,6 +545,7 @@ ${grid.join('')}`;
     attempts: DailyChallengeAttempt[],
   ): void {
     const correct = attempts.filter((attempt) => attempt.isCorrect).length;
+    const points = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
 
     const payload = {
       userId,

@@ -319,6 +319,13 @@ export class RoomsService {
         throw new NotFoundException('Room not found');
       }
 
+      // Revalidate lifecycle and expiry under the lock: the room may have
+      // started, closed, or expired while this join was waiting.
+      if (lockedRoom.status !== RoomStatus.LOBBY) {
+        throw new ConflictException('Room has already started');
+      }
+      this.assertPlayable(lockedRoom);
+
       const currentCount = await manager.count(RoomUser, {
         where: { roomId: room.id },
       });
@@ -522,9 +529,10 @@ export class RoomsService {
     const guessType = guessDto.guessType ?? GuessType.SONG_TITLE;
     const guess = guessDto.guess;
 
-    const matchResult = matchGuess(guess, lyric, guessType);
-    const isCorrect = typeof matchResult === "boolean" ? matchResult : matchResult.isCorrect;
-    const score = isCorrect ? (matchResult.points ?? this.calculateScore(lyric, guessType)) : 0;
+    const { answer, aliases } = this.selectAnswerAndAliases(lyric, guessType);
+    const matchResult = matchGuess(guess, answer, aliases);
+    const isCorrect = matchResult.isCorrect;
+    const score = isCorrect ? matchResult.points : 0;
 
     // Persist the score now that the guess is claimed.
     await this.roomUserRepository.update(roomUser.id, { score });
@@ -540,9 +548,42 @@ export class RoomsService {
     };
   }
 
-  private calculateScore(lyric: Lyrics, guessType: GuessType): number {
-    // Base score per guess type; kept simple and deterministic.
-    return guessType === GuessType.SONG_TITLE ? 100 : 50;
+  /**
+   * Select the canonical answer string and its accepted aliases for the
+   * requested guess type, matching the shared scoring contract.
+   */
+  private selectAnswerAndAliases(
+    lyric: Lyrics,
+    guessType: GuessType,
+  ): { answer: string; aliases: string[] } {
+    if (guessType === GuessType.ARTIST) {
+      return {
+        answer: lyric.artist ?? '',
+        aliases: this.normalizeAliases(lyric.artistAliases),
+      };
+    }
+    return {
+      answer: lyric.songTitle ?? '',
+      aliases: this.normalizeAliases(lyric.songTitleAliases),
+    };
+  }
+
+  private normalizeAliases(aliases: unknown): string[] {
+    if (!aliases) {
+      return [];
+    }
+    if (Array.isArray(aliases)) {
+      return aliases.filter(
+        (alias): alias is string => typeof alias === 'string' && alias.length > 0,
+      );
+    }
+    if (typeof aliases === 'string') {
+      return aliases
+        .split(',')
+        .map((alias) => alias.trim())
+        .filter((alias) => alias.length > 0);
+    }
+    return [];
   }
 
   private toLyricView(lyric: Lyrics, reveal: boolean): RoomLyricView {

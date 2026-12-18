@@ -199,6 +199,123 @@ describe('RoomsService', () => {
     });
   });
 
+  describe('submitGuess answer matching', () => {
+    const lyricWithAliases = {
+      ...mockLyric,
+      artist: 'Test Artist',
+      songTitle: 'Test Song',
+      artistAliases: ['Test Alias Artist'],
+      titleAliases: ['Test Alias Song'],
+    } as unknown as Lyrics;
+
+    const setupGuess = (guessValue: string, guessType: GuessType) => {
+      const roomUser = { ...mockRoomUser, hasGuessed: false, score: 0 } as RoomUser;
+      jest.spyOn(roomRepository, 'findOne').mockResolvedValue({
+        ...mockRoom,
+        lyric: lyricWithAliases,
+        roomUsers: [roomUser],
+      } as Room);
+      jest.spyOn(roomUserRepository, 'findOne').mockResolvedValue(roomUser);
+      jest.spyOn(roomUserRepository, 'update').mockResolvedValue({ affected: 1 } as any);
+      return service.submitGuess(mockRoom.id, '1', {
+        type: guessType,
+        value: guessValue,
+      } as any);
+    };
+
+    it('scores an artist alias fixture correctly', async () => {
+      const result = await setupGuess('Test Alias Artist', GuessType.ARTIST);
+
+      expect(result).toBeDefined();
+      expect(roomUserRepository.update).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ score: expect.any(Number) }),
+      );
+      const updateArg = (roomUserRepository.update as jest.Mock).mock.calls[0][1];
+      expect(updateArg.score).toBeGreaterThan(0);
+    });
+
+    it('scores a title alias fixture correctly', async () => {
+      const result = await setupGuess('Test Alias Song', GuessType.SONG_TITLE);
+
+      expect(result).toBeDefined();
+      const updateArg = (roomUserRepository.update as jest.Mock).mock.calls[0][1];
+      expect(updateArg.score).toBeGreaterThan(0);
+    });
+
+    it('persists zero points for an unrelated answer without a type error', async () => {
+      const result = await setupGuess('Completely Unrelated', GuessType.SONG_TITLE);
+
+      expect(result).toBeDefined();
+      const updateArg = (roomUserRepository.update as jest.Mock).mock.calls[0][1];
+      expect(updateArg.score).toBe(0);
+    });
+  });
+
+  describe('join locking', () => {
+    it('rejects a pending join when the room closes while waiting for the lock', async () => {
+      const openRoom = { ...mockRoom, isClosed: false, roomUsers: [] } as Room;
+      const closedRoom = { ...mockRoom, isClosed: true, roomUsers: [] } as Room;
+
+      jest
+        .spyOn(roomRepository, 'findOne')
+        .mockResolvedValueOnce(openRoom)
+        .mockResolvedValueOnce(closedRoom);
+
+      await expect(service.join(mockRoom.id, '1')).rejects.toThrow();
+      expect(roomUserRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('rejects a pending join when the room expires while waiting for the lock', async () => {
+      const openRoom = { ...mockRoom, isClosed: false, roomUsers: [] } as Room;
+      const expiredRoom = {
+        ...mockRoom,
+        isClosed: false,
+        expiresAt: new Date(Date.now() - 1000),
+        roomUsers: [],
+      } as Room;
+
+      jest
+        .spyOn(roomRepository, 'findOne')
+        .mockResolvedValueOnce(openRoom)
+        .mockResolvedValueOnce(expiredRoom);
+
+      await expect(service.join(mockRoom.id, '1')).rejects.toThrow();
+      expect(roomUserRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('admits exactly one player for the final available seat under concurrent joins', async () => {
+      const maxPlayers = 2;
+      const existingUser = { ...mockRoomUser, id: 'existing', userId: '2' } as RoomUser;
+      const roomWithOneSeat = {
+        ...mockRoom,
+        maxPlayers,
+        roomUsers: [existingUser],
+      } as unknown as Room;
+
+      jest.spyOn(roomRepository, 'findOne').mockResolvedValue(roomWithOneSeat);
+      jest.spyOn(roomUserRepository, 'findOne').mockResolvedValue(null);
+
+      let saved = 0;
+      jest.spyOn(roomUserRepository, 'save').mockImplementation(async (u: any) => {
+        saved += 1;
+        return u;
+      });
+
+      const results = await Promise.allSettled([
+        service.join(mockRoom.id, '3'),
+        service.join(mockRoom.id, '4'),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r) => r.status === 'rejected');
+
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect(saved).toBe(1);
+    });
+  });
+
   describe('room code retry exhaustion', () => {
     it('throws one conflict with one diagnostic log when code generation is exhausted, then succeeds on a later attempt', async () => {
       const loggerError = jest.spyOn(
