@@ -10,6 +10,7 @@ import { Genre } from '../lyrics/entities/genre.enum';
 import { MusicGenre } from '../users/entities/user.entity';
 import { GameRound } from './entities/game-round.entity';
 import { GameSession } from './entities/game-session.entity';
+import { GameStatus } from './entities/game-status.enum';
 
 const createQueryBuilderMock = (lyrics: Lyric[]) => {
   const qb: any = {
@@ -38,6 +39,7 @@ describe('GameLogicService', () => {
     create: jest.Mock;
     delete: jest.Mock;
   };
+  let eventEmitter: { emit: jest.Mock };
   let dataSource: { transaction: jest.Mock };
 
   const lyric = { id: 1, content: 'line', genre: Genre.Pop } as Lyric;
@@ -66,7 +68,7 @@ describe('GameLogicService', () => {
       get: jest.fn().mockReturnValue(undefined),
     };
 
-    const eventEmitter = {
+    eventEmitter = {
       emit: jest.fn(),
     };
 
@@ -133,6 +135,91 @@ describe('GameLogicService', () => {
     });
   });
 
+  describe('session activity consistency', () => {
+    it('does not persist an orphan round when the session expires concurrently during issuance', async () => {
+      const expiredSession = {
+        id: 'session-1',
+        status: GameStatus.ACTIVE,
+        expiresAt: new Date(Date.now() - 1000),
+        currentRound: 0,
+      } as unknown as GameSession;
+
+      sessionRepository.findOne.mockResolvedValueOnce(expiredSession);
+      sessionRepository.save.mockRejectedValueOnce(
+        new Error('Session expired concurrently'),
+      );
+
+      await expect(
+        (service as any).issueRound('session-1'),
+      ).rejects.toThrow();
+
+      expect(roundRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('returns the committed guess result even when downstream event delivery fails', async () => {
+      const round = {
+        id: 'round-1',
+        sessionId: 'session-1',
+        status: GameStatus.ACTIVE,
+        correctAnswer: 'line',
+        score: 100,
+      } as unknown as GameRound;
+
+      roundRepository.findOne.mockResolvedValueOnce(round);
+      roundRepository.save.mockResolvedValueOnce({
+        ...round,
+        status: GameStatus.COMPLETED,
+      });
+      eventEmitter.emit.mockImplementationOnce(() => {
+        throw new Error('Event delivery failed');
+      });
+
+      const result = await (service as any).guessRound('session-1', 'line');
+
+      expect(result).toBeDefined();
+      expect(roundRepository.save).toHaveBeenCalled();
+    });
+  });
+
+  describe('finished round result lookup', () => {
+    const finishedRound = {
+      id: 'round-2',
+      sessionId: 'session-2',
+      status: GameStatus.COMPLETED,
+      correctAnswer: 'line',
+      score: 100,
+      timedOut: true,
+    } as unknown as GameRound;
+
+    it('reproduces the original result including timeout on reconnect', async () => {
+      roundRepository.findOne.mockResolvedValueOnce(finishedRound);
+
+      const result = await (service as any).getRoundResult(
+        'session-2',
+        'player-1',
+      );
+
+      expect(result).toBeDefined();
+      expect(result.timedOut).toBe(true);
+      expect(result.score).toBe(100);
+    });
+
+    it('leaves progression and event counts unchanged across repeated reads', async () => {
+      roundRepository.findOne.mockResolvedValue(finishedRound);
+
+      const first = await (service as any).getRoundResult(
+        'session-2',
+        'player-1',
+      );
+      const second = await (service as any).getRoundResult(
+        'session-2',
+        'player-1',
+      );
+
+      expect(second).toEqual(first);
+      expect(roundRepository.save).not.toHaveBeenCalled();
+      expect(sessionRepository.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
   describe('guessRound transactional claim', () => {
     const buildRound = (overrides: Partial<GameRound> = {}) =>
       ({

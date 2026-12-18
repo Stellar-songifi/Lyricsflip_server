@@ -86,13 +86,37 @@ export function difficultyMultiplier(difficulty: number): number {
   return multipliers.hard;
 }
 
-/** The most a round can still score with `hintsUsed` hints taken. */
-export function maxRoundPoints(hintsUsed: number): number {
-  return Math.round(
-    (GAME_CONSTANTS.POINTS.CORRECT_GUESS +
-      GAME_CONSTANTS.POINTS.MAX_SPEED_BONUS) *
-      hintMultiplier(hintsUsed),
+/**
+ * Gross points for a round before the hint penalty: base points plus speed
+ * bonus, scaled by the difficulty multiplier, plus the streak bonus.
+ */
+function computeGrossPoints(
+  basePoints: number,
+  speedBonus: number,
+  multiplier: number,
+  streakBonus: number,
+): number {
+  return Math.round((basePoints + speedBonus) * multiplier) + streakBonus;
+}
+
+/**
+ * The most a round can still score with `hintsUsed` hints taken, given the
+ * round's difficulty and the streak it would extend.
+ */
+export function maxRoundPoints(
+  hintsUsed: number,
+  difficulty?: number,
+  streak = 0,
+): number {
+  const multiplier =
+    difficulty === undefined ? 1 : difficultyMultiplier(difficulty);
+  const gross = computeGrossPoints(
+    GAME_CONSTANTS.POINTS.CORRECT_GUESS,
+    GAME_CONSTANTS.POINTS.MAX_SPEED_BONUS,
+    multiplier,
+    computeStreakBonus(streak),
   );
+  return Math.round(gross * hintMultiplier(hintsUsed));
 }
 
 /**
@@ -148,6 +172,14 @@ export function scoreRound(input: RoundScoreInput): RoundScore {
 
   const speedBonus = computeSpeedBonus(basePoints, elapsedMs, windowMs);
   const streakBonus = computeStreakBonus(streak);
+  const gross = computeGrossPoints(
+    basePoints,
+    speedBonus,
+    multiplier,
+    streakBonus,
+  );
+  const points = Math.round(gross * hintMultiplier(hintsUsed));
+  const hintPenalty = gross - points;
   const rawScore = (basePoints + speedBonus) * multiplier + streakBonus;
   const grossPoints = Math.round(rawScore);
   const points = Math.round(grossPoints * hintMultiplier(hintsUsed));

@@ -20,6 +20,7 @@ import { Lyrics } from '../lyrics/entities/lyrics.entity';
 import { matchGuess } from './guess-matcher';
 import { Genre, isGenre, toGenre } from '../lyrics/entities/genre.enum';
 import {
+  EntityManager,
   In,
   IsNull,
   LessThan,
@@ -111,6 +112,21 @@ export interface GuessResult {
   grossPoints?: number;
   /** Final integer score awarded for the round. */
   finalPoints?: number;
+}
+
+/** Persisted score breakdown for a finished round, keyed by round and player. */
+export interface RoundResultBreakdown {
+  roundId: string;
+  userId: string;
+  isCorrect: boolean;
+  correctAnswer: string;
+  explanation?: string;
+  points: number;
+  speedBonus: number;
+  timedOut: boolean;
+  hintsUsed: number;
+  difficulty: number;
+  closedAt: Date;
 }
 
 /** Everything revealed so far by the hints taken on a round. */
@@ -249,6 +265,39 @@ export class GameLogicService {
     sessionId?: string,
     dailyDate?: string,
   ): Promise<GameRound> {
+    const issuedAt = new Date();
+    const expiresAt = new Date(
+      issuedAt.getTime() + GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS * 1000,
+    );
+
+    // The session check, the round insert and the session activity bump all
+    // happen in one transaction so a session that expires or finishes
+    // concurrently can never be left with an orphan round.
+    const round = await this.roundRepository.manager.transaction(
+      async (manager) => {
+        if (sessionId) {
+          await this.assertActiveParticipant(userId, sessionId, manager);
+          await manager.update(
+            GameSession,
+            { id: sessionId },
+            { lastActivityAt: issuedAt },
+          );
+        }
+
+        return manager.save(
+          manager.create(GameRound, {
+            userId,
+            lyricId,
+            sessionId: sessionId ?? null,
+            dailyDate: dailyDate ?? null,
+            issuedAt,
+            expiresAt,
+            answerWindowSeconds: this.answerWindowSeconds,
+            hintsUsed: 0,
+            closedAt: null,
+          }),
+        );
+      },
     if (sessionId) {
       await this.assertActiveParticipant(userId, sessionId);
     }
@@ -270,10 +319,6 @@ export class GameLogicService {
       }),
     );
 
-    if (sessionId) {
-      await this.touchSession(sessionId);
-    }
-
     const payload: RoundStartedPayload = {
       roundId: round.id,
       sessionId: round.sessionId ?? null,
@@ -282,7 +327,7 @@ export class GameLogicService {
       expiresAt: round.expiresAt,
       answerWindowSeconds: round.answerWindowSeconds,
     };
-    this.events.emit(RealtimeEvent.ROUND_STARTED, payload);
+    this.safeEmit(RealtimeEvent.ROUND_STARTED, payload);
 
     return round;
   }
@@ -396,10 +441,44 @@ export class GameLogicService {
     const now = new Date();
 
     if (round.expiresAt.getTime() <= now.getTime()) {
-      await this.roundRepository.update(
-        { id: round.id, closedAt: IsNull() },
-        { closedAt: now },
-      );
+      const lyric = await this.lyricsRepository.findOne({
+        where: { id: round.lyricId },
+      });
+      const correctAnswer =
+        dto.guessType === 'artist'
+          ? (lyric?.artist ?? '')
+          : (lyric?.songTitle ?? '');
+
+      await this.roundRepository.manager.transaction(async (manager) => {
+        const closed = await manager.update(
+          GameRound,
+          { id: round.id, closedAt: IsNull() },
+          { closedAt: now },
+        );
+        if (closed.affected) {
+          await this.persistRoundResult(manager, {
+            roundId: round.id,
+            userId,
+            isCorrect: false,
+            correctAnswer,
+            explanation: 'This round has expired',
+            points: 0,
+            speedBonus: 0,
+            timedOut: true,
+            hintsUsed: round.hintsUsed,
+            difficulty: lyric?.difficulty ?? 1,
+            closedAt: now,
+          });
+          if (round.sessionId) {
+            await manager.update(
+              GameSession,
+              { id: round.sessionId },
+              { lastActivityAt: now },
+            );
+          }
+        }
+      });
+
       this.emitRoundEnded(round, {
         isCorrect: false,
         points: 0,
@@ -427,6 +506,46 @@ export class GameLogicService {
 
     const lyric = await this.lyricsRepository.findOne({ where: { id: round.lyricId } });
 
+    const scored: GuessResult = {
+      ...result,
+      points: score.points,
+      speedBonus: score.speedBonus,
+      timedOut: score.timedOut,
+      hintsUsed: round.hintsUsed,
+    };
+
+    if (score.timedOut) {
+      scored.explanation = `Too late, no points awarded. ${result.explanation}`;
+    }
+
+    await this.roundRepository.manager.transaction(async (manager) => {
+      const closed = await manager.update(
+        GameRound,
+        { id: round.id, closedAt: IsNull() },
+        { closedAt: now },
+      );
+      if (!closed.affected) {
+        throw new ConflictException('This round has already been guessed');
+      }
+      await this.persistRoundResult(manager, {
+        roundId: round.id,
+        userId,
+        isCorrect: result.isCorrect && !score.timedOut,
+        correctAnswer: result.correctAnswer,
+        explanation: scored.explanation,
+        points: score.points,
+        speedBonus: score.speedBonus,
+        timedOut: score.timedOut,
+        hintsUsed: round.hintsUsed,
+        difficulty: lyric?.difficulty ?? 1,
+        closedAt: now,
+      });
+      if (lyric) {
+        await recordReferralRound(manager, {
+          roundId: round.id,
+          userId,
+          lyricId: round.lyricId,
+          correctInTime: result.isCorrect && !score.timedOut,
     // Claim the round, read its final hint count under a row lock, and record
     // the referral in a single transaction. If any step fails the claim is
     // rolled back so the round stays retryable.
@@ -470,6 +589,16 @@ export class GameLogicService {
           hintsUsed: locked.hintsUsed,
           difficulty: lyric?.difficulty ?? 1,
         });
+      }
+      if (round.sessionId) {
+        await manager.update(
+          GameSession,
+          { id: round.sessionId },
+          { lastActivityAt: now },
+        );
+      }
+    });
+
 
         if (lyric) {
           await recordReferralRound(manager, {
@@ -500,7 +629,6 @@ export class GameLogicService {
       finalPoints: score.finalPoints,
       hintsUsed,
     };
-=======
 
     if (score.timedOut) {
       scored.explanation = `Too late, no points awarded. ${result.explanation}`;
@@ -519,11 +647,83 @@ export class GameLogicService {
       finalPoints: score.finalPoints,
     });
 
-    if (round.sessionId) {
-      await this.touchSession(round.sessionId);
+    return scored;
+  }
+
+  /**
+   * Read-only lookup of the stored score breakdown for a finished round.
+   *
+   * Reproduces the original result (including timeouts) for a reconnecting
+   * player without mutating progression or emitting any events.
+   */
+  async getRoundResult(
+    userId: string,
+    roundId: string,
+  ): Promise<RoundResultBreakdown> {
+    const round = await this.roundRepository.findOne({
+      where: { id: roundId, userId },
+    });
+
+    if (!round) {
+      throw new NotFoundException('Round not found');
     }
 
-    return scored;
+    if (!round.closedAt) {
+      throw new ConflictException('This round has not finished yet');
+    }
+
+    const stored = await this.roundRepository.manager.query(
+      `SELECT * FROM game_round_results
+       WHERE round_id = $1 AND user_id = $2
+       LIMIT 1`,
+      [roundId, userId],
+    );
+
+    const row = Array.isArray(stored) ? stored[0] : undefined;
+    if (!row) {
+      throw new NotFoundException('Round result not found');
+    }
+
+    return {
+      roundId: row.round_id,
+      userId: row.user_id,
+      isCorrect: Boolean(row.is_correct),
+      correctAnswer: row.correct_answer,
+      explanation: row.explanation ?? undefined,
+      points: Number(row.points),
+      speedBonus: Number(row.speed_bonus),
+      timedOut: Boolean(row.timed_out),
+      hintsUsed: Number(row.hints_used),
+      difficulty: Number(row.difficulty),
+      closedAt: new Date(row.closed_at),
+    };
+  }
+
+  /** Persists the score breakdown for a finished round, keyed by round and player. */
+  private async persistRoundResult(
+    manager: EntityManager,
+    breakdown: RoundResultBreakdown,
+  ): Promise<void> {
+    await manager.query(
+      `INSERT INTO game_round_results
+         (round_id, user_id, is_correct, correct_answer, explanation, points,
+          speed_bonus, timed_out, hints_used, difficulty, closed_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       ON CONFLICT (round_id, user_id) DO NOTHING`,
+      [
+        breakdown.roundId,
+        breakdown.userId,
+        breakdown.isCorrect,
+        breakdown.correctAnswer,
+        breakdown.explanation ?? null,
+        breakdown.points,
+        breakdown.speedBonus,
+        breakdown.timedOut,
+        breakdown.hintsUsed,
+        breakdown.difficulty,
+        breakdown.closedAt,
+      ],
+    );
   }
 
   /**
@@ -624,7 +824,7 @@ export class GameLogicService {
     const hints: RoundHints = {
       level,
       hintsRemaining: maxHints - level,
-      maxPoints: maxRoundPoints(level),
+      maxPoints: maxRoundPoints(level, lyric.difficulty ?? 1),
     };
 
     if (level >= 1) {
@@ -896,8 +1096,13 @@ export class GameLogicService {
   async assertActiveParticipant(
     userId: string,
     sessionId: string,
+    manager?: EntityManager,
   ): Promise<void> {
-    const session = await this.sessionRepository.findOne({
+    const repo = manager
+      ? manager.getRepository(GameSession)
+      : this.sessionRepository;
+
+    const session = await repo.findOne({
       where: { id: sessionId },
     });
 
@@ -909,7 +1114,7 @@ export class GameLogicService {
       throw new ConflictException('This session is no longer active');
     }
 
-    const participants = await this.sessionRepository.manager
+    const participants = await (manager ?? this.sessionRepository.manager)
       .createQueryBuilder()
       .select('1')
       .from('game_session_players', 'p')
@@ -928,6 +1133,19 @@ export class GameLogicService {
       { id: sessionId },
       { lastActivityAt: new Date() },
     );
+  }
+
+  /** Emits a realtime event, isolating downstream delivery failures. */
+  private safeEmit(event: RealtimeEvent, payload: unknown): void {
+    try {
+      this.events.emit(event, payload);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error(
+        `Failed to emit ${event}: ${message}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    }
   }
 
   /** Emits the round-ended realtime event for a closed round. */
@@ -964,7 +1182,7 @@ export class GameLogicService {
       finalPoints: outcome.finalPoints,
       closedAt: new Date(),
     };
-    this.events.emit(RealtimeEvent.ROUND_ENDED, payload);
+    this.safeEmit(RealtimeEvent.ROUND_ENDED, payload);
   }
 }
 

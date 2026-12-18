@@ -317,6 +317,31 @@ export class GameController {
   }
 
   /**
+   * GET /game/rounds/:id/result - Read the committed result of a finished round.
+   * Read-only: repeated reads never mutate progression or emit events.
+   */
+  @ApiBearerAuth('JWT-auth')
+  @ApiOperation({
+    summary: 'Get the committed result of a finished round',
+    description:
+      'Returns the stored score breakdown for a finished round owned by the ' +
+      'authenticated player, including timeout outcomes. Safe to call ' +
+      'repeatedly; it never mutates progression or emits events.',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'The committed round result.',
+    type: Object,
+  })
+  @Get('rounds/:id/result')
+  async getRoundResult(
+    @Param('id', ParseUUIDPipe) roundId: string,
+    @GetUser() user: User,
+  ): Promise<GuessResultResponse> {
+    return this.gameLogicService.getRoundResult(user.id, roundId);
+  }
+
+  /**
    * GET /game/stats - Get statistics about available lyrics
    */
   @ApiBearerAuth('JWT-auth')
