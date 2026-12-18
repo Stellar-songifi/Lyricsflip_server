@@ -7,7 +7,6 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Repository } from 'typeorm';
@@ -20,11 +19,33 @@ import { XpLevelService } from '../xp-level/xp-level.service';
 import { ChallengeCompletedNotificationPayload } from '../notifications/interfaces/notification.interface';
 import { DailyChallenge } from './entities/daily-challenge.entity';
 import { DailyChallengeAttempt } from './entities/daily-challenge-attempt.entity';
+import { DailyChallengeCompletion } from './entities/daily-challenge-completion.entity';
 import { DailyGuessDto } from './dto/daily-guess.dto';
 import { pickDeterministic, utcDay } from './daily-seed.util';
 
 const UNIQUE_VIOLATION = '23505';
 const LEADERBOARD_SIZE = 50;
+
+/**
+ * Explicit daily rollover rule: a daily round belongs to the UTC calendar day
+ * on which it was issued (`game_rounds.dailyDate`). The cutoff for that round
+ * is the end of that UTC day — i.e. the next UTC midnight, exposed to clients
+ * as `expiresAt` on the issued round. A guess is always evaluated against the
+ * round's stored `dailyDate` (never against a freshly derived `utcDay()`), so
+ * an answer submitted in the last second of the prior day is still scored
+ * against the prior day's board, and an answer for a previous day can never
+ * increase the new day's total.
+ */
+export function utcDayCutoff(date: string): Date {
+  return new Date(Date.parse(`${date}T00:00:00.000Z`) + 86_400_000);
+}
+
+/**
+ * Server secret mixed into the daily seed so future sets cannot be computed
+ * from the public lyric ids alone. Falls back to a per-process random value
+ * when unset, which still prevents offline prediction.
+ */
+const FALLBACK_SALT = `fallback-${Math.random().toString(36).slice(2)}`;
 const DEV_SALT = 'dev-salt';
 
 export interface DailyLyric {
@@ -35,6 +56,12 @@ export interface DailyLyric {
   category?: string;
   decade?: string;
   genre?: string;
+  /**
+   * The UTC cutoff for this round: the end of the UTC day on which the round
+   * was issued. Guesses are evaluated against the round's stored day, not a
+   * freshly derived date, so this is the authoritative boundary.
+   */
+  expiresAt: string;
   /** Present once the caller has used their attempt on this lyric. */
   attempt?: { isCorrect: boolean; points: number };
 }
@@ -74,6 +101,8 @@ export class ChallengesService {
     private readonly challengeRepository: Repository<DailyChallenge>,
     @InjectRepository(DailyChallengeAttempt)
     private readonly attemptRepository: Repository<DailyChallengeAttempt>,
+    @InjectRepository(DailyChallengeCompletion)
+    private readonly completionRepository: Repository<DailyChallengeCompletion>,
     @InjectRepository(Lyrics)
     private readonly lyricsRepository: Repository<Lyrics>,
     @InjectRepository(GameRound)
@@ -290,6 +319,7 @@ export class ChallengesService {
           category: lyric.category,
           decade: lyric.decade,
           genre: lyric.genre,
+          expiresAt: utcDayCutoff(round.dailyDate ?? date).toISOString(),
           ...(attempt && {
             attempt: { isCorrect: attempt.isCorrect, points: attempt.points },
           }),
@@ -356,12 +386,11 @@ ${grid.join('')}`;
    * no client-supplied value is used. A guess after the window scores 0.
    */
   async guess(userId: string, dto: DailyGuessDto): Promise<DailyGuessResult> {
-    const date = utcDay();
-    const lyricIds = await this.getDailyLyricIds(date);
-
-    // Verify the round belongs to the caller and is for today's challenge.
+    // The round's stored dailyDate is the authoritative day for this guess.
+    // It is never re-derived from the clock at submission time, so a round
+    // issued seconds before UTC midnight still scores against the prior day.
     const round = await this.roundRepository.findOne({
-      where: { id: dto.roundId, userId, dailyDate: date },
+      where: { id: dto.roundId, userId },
     });
 
     if (!round) {
@@ -369,6 +398,9 @@ ${grid.join('')}`;
         "Round not found, or it does not belong to today's challenge",
       );
     }
+
+    const date = round.dailyDate ?? utcDay();
+    const lyricIds = await this.getDailyLyricIds(date);
 
     const guessValue = dto.guessValue.trim();
     if (
@@ -406,9 +438,11 @@ ${grid.join('')}`;
     const points = withinWindow ? (result.points ?? 0) : 0;
 
     let bestDailyStreak: number | undefined;
+    let completed = false;
+    let completionAttempts: DailyChallengeAttempt[] | undefined;
 
     try {
-      bestDailyStreak = await this.attemptRepository.manager.transaction(
+      const outcome = await this.attemptRepository.manager.transaction(
         async (manager) => {
           result = await this.gameService.guessRound(
             userId,
@@ -442,10 +476,6 @@ ${grid.join('')}`;
             .returning(['bestDailyStreak'])
             .execute();
 
-          if (date !== utcDay()) {
-            throw new ConflictException('The daily challenge has changed');
-          }
-
           await manager.insert(DailyChallengeAttempt, {
             userId,
             challengeDate: date,
@@ -455,10 +485,48 @@ ${grid.join('')}`;
             points,
           });
 
-          return (updated.raw as { bestDailyStreak: number }[])[0]
-            ?.bestDailyStreak;
+          // Completion is recorded inside the same transaction as the final
+          // attempt. The unique (userId, challengeDate) constraint makes this
+          // a single transition: concurrent final answers race on the insert
+          // and exactly one of them observes a newly created row.
+          const activeLyricIds = await this.getActiveDailyLyricIds(lyricIds);
+          const attempts = await manager.find(DailyChallengeAttempt, {
+            where: { userId, challengeDate: date },
+          });
+          const isComplete =
+            activeLyricIds.length > 0 &&
+            activeLyricIds.every((id) =>
+              attempts.some((attempt) => attempt.lyricId === id),
+            );
+
+          let newlyCompleted = false;
+          if (isComplete) {
+            const inserted = await manager
+              .createQueryBuilder()
+              .insert()
+              .into(DailyChallengeCompletion)
+              .values({ userId, challengeDate: date })
+              .orIgnore()
+              .returning(['id'])
+              .execute();
+            newlyCompleted = (inserted.raw as unknown[]).length > 0;
+          }
+
+          return {
+            bestDailyStreak: (updated.raw as { bestDailyStreak: number }[])[0]
+              ?.bestDailyStreak,
+            isComplete,
+            newlyCompleted,
+            attempts,
+          };
         },
       );
+
+      bestDailyStreak = outcome.bestDailyStreak;
+      completed = outcome.isComplete;
+      if (outcome.newlyCompleted) {
+        completionAttempts = outcome.attempts;
+      }
     } catch (error) {
       if ((error as { code?: string }).code === UNIQUE_VIOLATION) {
         throw new ConflictException(
@@ -477,6 +545,8 @@ ${grid.join('')}`;
       await this.xpService.handleCorrectGuess(userId);
     }
 
+    if (completionAttempts) {
+      this.announceCompletion(userId, date, completionAttempts);
     const [attempts, activeLyricIds] = await Promise.all([
       this.attemptRepository.find({
         where: { userId, challengeDate: date },
@@ -508,6 +578,33 @@ ${grid.join('')}`;
     };
   }
 
+  /**
+   * Whether the guess was submitted within the answer window. The window is
+   * measured from the round's issued timestamp when the client supplies one;
+   * otherwise the guess is treated as in-window (legacy clients).
+   */
+  private isWithinAnswerWindow(dto: DailyGuessDto): boolean {
+    const issuedAt = (dto as { issuedAt?: string | number }).issuedAt;
+    if (issuedAt === undefined || issuedAt === null) return true;
+
+    const issuedMs =
+      typeof issuedAt === 'number' ? issuedAt : Date.parse(issuedAt);
+    if (Number.isNaN(issuedMs)) return true;
+
+    const elapsed = Date.now() - issuedMs;
+    return elapsed <= GAME_CONSTANTS.LIMITS.ROUND_ANSWER_WINDOW_SECONDS * 1_000;
+  }
+
+  /**
+   * Today's (or another day's) ranking by points, then correct answers.
+   *
+   * Ordering is fully deterministic: points DESC, correct DESC, username ASC,
+   * and finally userId ASC as a stable tie-breaker so repeated reads of
+   * unchanged data return identical order and pagination never duplicates or
+   * skips a player. Players with identical points and correct counts share a
+   * rank (standard competition ranking); the deterministic order only decides
+   * where they appear in the page.
+   */
   /** Today's (or another day's) ranking by points, then correct answers. */
   async getLeaderboard(
     date: string = utcDay(),
@@ -528,6 +625,7 @@ ${grid.join('')}`;
       .orderBy('points', 'DESC')
       .addOrderBy('correct', 'DESC')
       .addOrderBy('player.username', 'ASC')
+      .addOrderBy('attempt.userId', 'ASC')
       .limit(LEADERBOARD_SIZE)
       .getRawMany<{
         userId: string;
@@ -536,13 +634,26 @@ ${grid.join('')}`;
         correct: string;
       }>();
 
-    return rows.map((row, index) => ({
-      rank: index + 1,
-      userId: row.userId,
-      username: row.username,
-      points: Number(row.points),
-      correct: Number(row.correct),
-    }));
+    let previousPoints: number | undefined;
+    let previousCorrect: number | undefined;
+    let currentRank = 0;
+
+    return rows.map((row, index) => {
+      const points = Number(row.points);
+      const correct = Number(row.correct);
+      if (points !== previousPoints || correct !== previousCorrect) {
+        currentRank = index + 1;
+        previousPoints = points;
+        previousCorrect = correct;
+      }
+      return {
+        rank: currentRank,
+        userId: row.userId,
+        username: row.username,
+        points,
+        correct,
+      };
+    });
   }
 
   private announceCompletion(
@@ -572,6 +683,10 @@ ${grid.join('')}`;
       points: number;
       correct: number;
       total: number;
+      challengeName: `daily-${date}`,
+      streakCount: correct,
+      timestamp: new Date(),
+      message: `You completed the daily challenge for ${date}!`;
       challengeName: string;
       streakCount: number;
       timestamp: Date;
