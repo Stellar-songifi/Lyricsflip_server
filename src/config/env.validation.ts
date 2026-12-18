@@ -225,16 +225,17 @@ export const envValidationSchema = Joi.object({
   CALIBRATION_ENABLED: Joi.string().valid('true', 'false').default('false'),
   /**
    * Server secret mixed into the daily seed so future sets cannot be computed
-   * from public lyric ids alone. Required in production (R3-15, R3-51).
+   * from public lyric ids alone. Daily selection depends on identical
+   * configuration across instances (R3-15, R3-51).
+   *
+   * - Production: required, at least 16 characters.
+   * - Local / test: optional, defaults to an empty string.
    */
   DAILY_CHALLENGE_SALT: Joi.string().when('NODE_ENV', {
     is: 'production',
     then: Joi.string().min(16).required(),
-    otherwise: Joi.string().optional().allow(''),
+    otherwise: Joi.string().optional().allow('').default(''),
   }),
-  // Salt for the daily challenge derivation (R3-51). Required in production
-  // (see ProductionSafetyCheck).
-  DAILY_CHALLENGE_SALT: Joi.string().optional().allow(''),
   // Number of app instances expected to run behind the load balancer. When
   // greater than 1, REDIS_URL is required so caches/rate limits are shared
   // (R3-46, R3-47; see ProductionSafetyCheck).

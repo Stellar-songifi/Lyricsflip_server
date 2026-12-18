@@ -13,9 +13,12 @@ import { SubscriptionRevoker } from './subscription-revoker.service';
     TypeOrmModule.forFeature([GameSession, RoomUser]),
     JwtModule.register({}),
   ],
-  providers: [RealtimeGateway, EntityEventsSubscriber, SocketAuthenticator],
-  exports: [RealtimeGateway],
-  providers: [RealtimeGateway, EntityEventsSubscriber, SubscriptionRevoker],
+  providers: [
+    RealtimeGateway,
+    EntityEventsSubscriber,
+    SocketAuthenticator,
+    SubscriptionRevoker,
+  ],
   exports: [RealtimeGateway, SubscriptionRevoker],
 })
 export class RealtimeModule {}
