@@ -149,4 +149,69 @@ describe('DifficultyCalibratorJob', () => {
     expect(lyricsRepository.update).toHaveBeenCalledWith(1, { difficulty: 1 });
     expect(lyricsRepository.update).toHaveBeenCalledWith(2, { difficulty: 5 });
   });
+
+  describe('dry run preview', () => {
+    it('performs zero lyric updates and reports sample sizes and proposed tiers', async () => {
+      ghQueryBuilder.getRawMany.mockResolvedValue([
+        { lyricId: 1, total: '20', correct: '18' }, // rate=0.90 → 1
+        { lyricId: 2, total: '20', correct: '2' },  // rate=0.10 → 5
+        { lyricId: 3, total: '15', correct: '12' }, // rate=0.80 → 1 (unchanged)
+      ]);
+      lyricsRepository.findOne.mockImplementation(async ({ where }: any) => {
+        if (where.id === 1) return { id: 1, difficulty: 3 };
+        if (where.id === 2) return { id: 2, difficulty: 3 };
+        if (where.id === 3) return { id: 3, difficulty: 1 };
+        return null;
+      });
+
+      const preview = await job.previewCalibration();
+
+      expect(lyricsRepository.update).not.toHaveBeenCalled();
+      expect(preview.changes).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            lyricId: 1,
+            sampleSize: 20,
+            currentDifficulty: 3,
+            proposedDifficulty: 1,
+          }),
+          expect.objectContaining({
+            lyricId: 2,
+            sampleSize: 20,
+            currentDifficulty: 3,
+            proposedDifficulty: 5,
+          }),
+        ]),
+      );
+      expect(preview.changes).toHaveLength(2);
+      expect(preview.changes.find((c) => c.lyricId === 3)).toBeUndefined();
+    });
+
+    it('applying against unchanged data produces exactly the previewed changes', async () => {
+      ghQueryBuilder.getRawMany.mockResolvedValue([
+        { lyricId: 1, total: '20', correct: '18' }, // rate=0.90 → 1
+        { lyricId: 2, total: '20', correct: '2' },  // rate=0.10 → 5
+        { lyricId: 3, total: '15', correct: '12' }, // rate=0.80 → 1 (unchanged)
+      ]);
+      lyricsRepository.findOne.mockImplementation(async ({ where }: any) => {
+        if (where.id === 1) return { id: 1, difficulty: 3 };
+        if (where.id === 2) return { id: 2, difficulty: 3 };
+        if (where.id === 3) return { id: 3, difficulty: 1 };
+        return null;
+      });
+
+      const preview = await job.previewCalibration();
+      expect(lyricsRepository.update).not.toHaveBeenCalled();
+
+      const appliedCount = await job.runCalibration();
+
+      expect(appliedCount).toBe(preview.changes.length);
+      expect(lyricsRepository.update).toHaveBeenCalledTimes(preview.changes.length);
+      for (const change of preview.changes) {
+        expect(lyricsRepository.update).toHaveBeenCalledWith(change.lyricId, {
+          difficulty: change.proposedDifficulty,
+        });
+      }
+    });
+  });
 });

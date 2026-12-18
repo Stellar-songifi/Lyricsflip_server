@@ -1,4 +1,3 @@
-import { ConfigService } from '@nestjs/config';
 import {
   BadRequestException,
   ConflictException,
@@ -26,13 +25,7 @@ import { pickDeterministic, utcDay } from './daily-seed.util';
 
 const UNIQUE_VIOLATION = '23505';
 const LEADERBOARD_SIZE = 50;
-
-/**
- * Server secret mixed into the daily seed so future sets cannot be computed
- * from the public lyric ids alone. Falls back to a per-process random value
- * when unset, which still prevents offline prediction.
- */
-const FALLBACK_SALT = `fallback-${Math.random().toString(36).slice(2)}`;
+const DEV_SALT = 'dev-salt';
 
 export interface DailyLyric {
   /** The server-issued round id the client must pass back when guessing. */
@@ -89,24 +82,25 @@ export class ChallengesService {
     private readonly xpService: XpLevelService,
     private readonly events: EventEmitter2,
     @Optional() private readonly config?: ConfigService,
-    private readonly configService: ConfigService,
   ) {}
 
   /**
    * Server secret mixed into the daily seed so future sets cannot be predicted
    * from the public lyric ids alone. Required in production; a short default
    * is used in development/test so the app starts without configuration.
+   * This is the single authoritative salt expression for daily selection.
    */
   private get dailyChallengeSalt(): string {
-    const salt = this.configService.get<string>('DAILY_CHALLENGE_SALT');
+    const config = this.config ?? new ConfigService();
+    const salt = config.get<string>('DAILY_CHALLENGE_SALT');
     if (!salt) {
-      if (this.configService.get<string>('NODE_ENV') === 'production') {
+      if (config.get<string>('NODE_ENV') === 'production') {
         // env.validation.ts already rejects this at boot, but guard again.
         throw new InternalServerErrorException(
           'DAILY_CHALLENGE_SALT must be set in production',
         );
       }
-      return 'dev-salt';
+      return DEV_SALT;
     }
     return salt;
   }
@@ -134,15 +128,21 @@ export class ChallengesService {
         );
       }
 
+      // Canonicalize the candidate pool so shuffled input ids always produce
+      // the same ordered set for a fixed seed.
+      const candidateIds = pool
+        .map((lyric) => lyric.id)
+        .sort((a, b) => a - b);
+
       const lyricIds = pickDeterministic(
-        pool.map((lyric) => lyric.id),
+        candidateIds,
         GAME_CONSTANTS.LIMITS.DAILY_CHALLENGE_SIZE,
-        `${date}:${this.config?.get<string>('DAILY_CHALLENGE_SALT') ?? FALLBACK_SALT}`,
         `${date}:${this.dailyChallengeSalt}`,
       );
 
       // A concurrent request may have stored the day's set first; ignore the
-      // conflict and read back whichever row won.
+      // conflict and read back whichever row won so every worker converges on
+      // the same authoritative row for the date.
       await this.challengeRepository
         .createQueryBuilder()
         .insert()
@@ -387,6 +387,11 @@ ${grid.join('')}`;
     // Delegate scoring and window enforcement entirely to the game service.
     // guessRound measures elapsed time against game_rounds.issuedAt, which was
     // set by the server when the round was issued — the client cannot influence
+    // the timer. Round closure and attempt insertion share one transaction so
+    // a failure in the second step cannot consume a question without updating
+    // the board.
+    let result: Awaited<ReturnType<GameLogicService['guessRound']>>;
+    let points = 0;
     // the timer. It also applies the stored aliases for the selected answer
     // type, so daily scoring matches solo play.
     const result = await this.gameService.guessRound(userId, {
@@ -401,9 +406,24 @@ ${grid.join('')}`;
     const points = withinWindow ? (result.points ?? 0) : 0;
 
     let bestDailyStreak: number | undefined;
+
     try {
       bestDailyStreak = await this.attemptRepository.manager.transaction(
         async (manager) => {
+          result = await this.gameService.guessRound(
+            userId,
+            {
+              roundId: dto.roundId,
+              guessType: dto.guessType,
+              guessValue,
+            },
+            manager,
+          );
+
+          // Forward the scored timeout and points into daily storage: a late
+          // guess records zero with the configured window.
+          points = result.timedOut ? 0 : (result.points ?? 0);
+
           const updated = await manager
             .createQueryBuilder()
             .update(User)
@@ -452,6 +472,7 @@ ${grid.join('')}`;
       this.events.emit('user.daily_streak', { userId, bestDailyStreak });
     }
 
+    if (result!.isCorrect && !result!.timedOut) {
     if (result.isCorrect && withinWindow) {
       await this.xpService.handleCorrectGuess(userId);
     }
@@ -479,29 +500,12 @@ ${grid.join('')}`;
     }
 
     return {
-      isCorrect: result.isCorrect,
-      correctAnswer: result.correctAnswer,
-      explanation: result.explanation ?? '',
+      isCorrect: result!.isCorrect,
+      correctAnswer: result!.correctAnswer,
+      explanation: result!.explanation ?? '',
       points,
       completed,
     };
-  }
-
-  /**
-   * Whether the guess was submitted within the answer window. The window is
-   * measured from the round's issued timestamp when the client supplies one;
-   * otherwise the guess is treated as in-window (legacy clients).
-   */
-  private isWithinAnswerWindow(dto: DailyGuessDto): boolean {
-    const issuedAt = (dto as { issuedAt?: string | number }).issuedAt;
-    if (issuedAt === undefined || issuedAt === null) return true;
-
-    const issuedMs =
-      typeof issuedAt === 'number' ? issuedAt : Date.parse(issuedAt);
-    if (Number.isNaN(issuedMs)) return true;
-
-    const elapsed = Date.now() - issuedMs;
-    return elapsed <= GAME_CONSTANTS.LIMITS.ROUND_ANSWER_WINDOW_SECONDS * 1_000;
   }
 
   /** Today's (or another day's) ranking by points, then correct answers. */
@@ -551,6 +555,8 @@ ${grid.join('')}`;
 
     const points = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
 
+    const points = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
+
     const payload = {
       userId,
       challengeDate: date,
@@ -566,10 +572,10 @@ ${grid.join('')}`;
       points: number;
       correct: number;
       total: number;
-      challengeName: `daily-${date}`,
-      streakCount: correct,
-      timestamp: new Date(),
-      message: `You completed the daily challenge for ${date}!`,
+      challengeName: string;
+      streakCount: number;
+      timestamp: Date;
+      message: string;
     };
 
     this.events.emit('user.completed_challenge', payload);
