@@ -132,6 +132,19 @@ describe('WagerService', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+    mockWagerRepository.findOne.mockReset();
+    mockWagerRepository.save.mockReset();
+    mockWagerRepository.create.mockReset();
+    mockWagerRepository.createQueryBuilder.mockReset();
+    mockUserRepository.findOne.mockReset();
+    mockTokenService.openEscrow.mockReset();
+    mockTokenService.stakeTokens.mockReset();
+    mockTokenService.confirmStake.mockReset();
+    mockTokenService.releaseToWinner.mockReset();
+    mockTokenService.refundEscrow.mockReset();
+    mockTokenService.getUserBalance.mockReset();
+    mockTokenService.hasSufficientTokens.mockReset();
+    mockTokenService.reconcile.mockReset();
   });
 
   describe('createWager', () => {
@@ -1006,4 +1019,57 @@ describe('WagerService', () => {
     });
   });
 
-  describe('contextFor
+  describe('contextFor', () => {
+    it('builds the provider context for player A', async () => {
+      const row = wagerRow();
+      mockWagerRepository.findOne.mockResolvedValue(row);
+
+      const context = await service.contextFor(SESSION_ID, mockPlayerA.id);
+
+      expect(context).toEqual(
+        expect.objectContaining({
+          sessionId: SESSION_ID,
+          playerId: mockPlayerA.id,
+        }),
+      );
+      expect(mockWagerRepository.findOne).toHaveBeenCalledWith({
+        where: { sessionId: SESSION_ID },
+        relations: ['playerA', 'playerB', 'winner'],
+      });
+    });
+
+    it('builds the provider context for player B', async () => {
+      const row = wagerRow();
+      mockWagerRepository.findOne.mockResolvedValue(row);
+
+      const context = await service.contextFor(SESSION_ID, mockPlayerB.id);
+
+      expect(context).toEqual(
+        expect.objectContaining({
+          sessionId: SESSION_ID,
+          playerId: mockPlayerB.id,
+        }),
+      );
+    });
+
+    it('passes the session and player identifiers to the token provider', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(wagerRow());
+      mockTokenService.stakeTokens.mockResolvedValue(confirmed());
+
+      await service.acceptWager(SESSION_ID, mockPlayerB.id);
+
+      expect(mockTokenService.stakeTokens).toHaveBeenCalledWith(
+        mockPlayerB.id,
+        expect.objectContaining({ sessionId: SESSION_ID }),
+      );
+    });
+
+    it('throws when the wager does not exist', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.contextFor(SESSION_ID, mockPlayerA.id),
+      ).rejects.toThrow(NotFoundException);
+    });
+  });
+});
