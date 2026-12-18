@@ -204,6 +204,48 @@ describe('Realtime (e2e)', () => {
 
     expect(carolHears).not.toHaveBeenCalled();
   });
+
+  it('revokes a channel for every socket of a player without affecting other memberships', async () => {
+    const [a1, a2, b] = await Promise.all([
+      connect(alice),
+      connect(alice),
+      connect(bob),
+    ]);
+
+    await expect(
+      a1.emitWithAck('subscribe', { type: 'session', id: sessionId }),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      a2.emitWithAck('subscribe', { type: 'session', id: sessionId }),
+    ).resolves.toMatchObject({ ok: true });
+    await expect(
+      b.emitWithAck('subscribe', { type: 'session', id: sessionId }),
+    ).resolves.toMatchObject({ ok: true });
+
+    const gateway = app.get(RealtimeGateway);
+    await gateway.revokeChannel(alice, `session:${sessionId}`);
+
+    const aliceHears = jest.fn();
+    a1.onAny(aliceHears);
+    a2.onAny(aliceHears);
+
+    const bobStarted = next(b, 'round.started');
+    events.emit(RealtimeEvent.ROUND_STARTED, {
+      roundId: 'r2',
+      sessionId,
+      userId: alice,
+      issuedAt: new Date(),
+      expiresAt: new Date(),
+      answerWindowSeconds: 20,
+    });
+    await expect(bobStarted).resolves.toMatchObject({
+      roundId: 'r2',
+      userId: alice,
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(aliceHears).not.toHaveBeenCalled();
+  });
 });
 
 describe('Game gateway (e2e)', () => {
