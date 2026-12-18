@@ -89,4 +89,54 @@ describe('matchGuess', () => {
       expect(matchGuess('', 'Drake').isCorrect).toBe(false);
     });
   });
+
+  describe('non-Latin titles', () => {
+    it('accepts an exact Japanese title', () => {
+      const result = matchGuess('夜に駆ける', '夜に駆ける');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('accepts an exact Arabic title', () => {
+      const result = matchGuess('أحبك', 'أحبك');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('accepts a Japanese alias matching the canonical title', () => {
+      const result = matchGuess('夜に駆ける', '夜に駆ける (Yoru ni Kakeru)');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('accepts an Arabic alias matching the canonical title', () => {
+      const result = matchGuess('أحبك', 'أحبك (I Love You)');
+      expect(result.isCorrect).toBe(true);
+      expect(result.isExactMatch).toBe(true);
+      expect(result.points).toBeGreaterThan(0);
+    });
+
+    it('rejects a non-matching Japanese guess', () => {
+      expect(matchGuess('夜に走る', '夜に駆ける').isCorrect).toBe(false);
+    });
+
+    it('rejects a non-matching Arabic guess', () => {
+      expect(matchGuess('أكرهك', 'أحبك').isCorrect).toBe(false);
+  describe('aliases', () => {
+    it('scores a title alias the same base points as the canonical title', () => {
+      const canonical = matchGuess('Bohemian Rhapsody', 'Bohemian Rhapsody');
+      const alias = matchGuess('Bo Rhap', 'Bohemian Rhapsody', ['Bo Rhap']);
+      expect(alias.isCorrect).toBe(true);
+      expect(alias.points).toBe(canonical.points);
+    });
+
+    it('does not earn title points for an alias passed for the wrong answer type', () => {
+      const result = matchGuess('Bo Rhap', 'Bohemian Rhapsody', ['Queen']);
+      expect(result.isCorrect).toBe(false);
+      expect(result.points).toBe(0);
+    });
+  });
 });

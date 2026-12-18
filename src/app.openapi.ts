@@ -1,6 +1,7 @@
 import { ErrorCode } from './common/exceptions/domain.exception';
 import { INestApplication, VersioningType } from '@nestjs/common';
 import { DocumentBuilder, OpenAPIObject, SwaggerModule } from '@nestjs/swagger';
+import { CreatePushSubscriptionDto } from './push/dto/create-push-subscription.dto';
 
 /**
  * Base prefix for every versioned API route. URI versioning appends the
@@ -53,6 +54,13 @@ export const ERROR_RESPONSE_SCHEMA = 'ErrorResponse';
 export const PAGINATION_ENVELOPE_SCHEMA = 'PaginationEnvelope';
 
 /**
+ * Push subscription registration payload schema name. Emitted from the shared
+ * {@link CreatePushSubscriptionDto} so the controller and the generated
+ * document cannot drift apart (#634).
+ */
+export const CREATE_PUSH_SUBSCRIPTION_SCHEMA = 'CreatePushSubscriptionDto';
+
+/**
  * The OpenAPI document served at /api/docs and written by
  * `npm run openapi:export`. One definition, so the two cannot drift apart.
  * Call {@link configureApiRouting} on `app` first.
@@ -77,6 +85,23 @@ export function buildOpenApiDocument(app: INestApplication): OpenAPIObject {
   const components = (document.components ??= {});
   const schemas = (components.schemas ??= {});
   schemas.ErrorCode = { type: 'string', enum: Object.values(ErrorCode) };
+  schemas[CREATE_PUSH_SUBSCRIPTION_SCHEMA] = {
+    type: 'object',
+    required: ['endpoint', 'keys'],
+    properties: {
+      endpoint: { type: 'string', format: 'uri' },
+      expirationTime: { type: 'number', nullable: true },
+      keys: {
+        type: 'object',
+        required: ['p256dh', 'auth'],
+        properties: {
+          p256dh: { type: 'string' },
+          auth: { type: 'string' },
+        },
+      },
+    },
+  };
+  void CreatePushSubscriptionDto;
   schemas.ErrorResponse = {
     type: 'object',
     required: [

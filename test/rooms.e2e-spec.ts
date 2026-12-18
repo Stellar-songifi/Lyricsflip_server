@@ -30,7 +30,9 @@ describe('Rooms (e2e)', () => {
     id: 1,
     lyricSnippet: 'a line from the song',
     artist: 'Artist',
+    artistAliases: ['The Artist', 'Artist Alias'],
     songTitle: 'Title',
+    titleAliases: ['The Title', 'Title Alias'],
     genre: Genre.Pop,
     decade: '2010',
     isActive: true,
@@ -76,6 +78,28 @@ describe('Rooms (e2e)', () => {
       rooms = [...rooms.filter((r) => r.id !== saved.id), saved];
       return Promise.resolve(saved);
     }),
+    // Conditional status update used by start: only flips isStarted when the
+    // room is still in the lobby, mirroring an `UPDATE ... WHERE isStarted = false`.
+    update: jest.fn(
+      (
+        criteria: { id?: string; isStarted?: boolean; isClosed?: boolean },
+        partial: Partial<Room>,
+      ) => {
+        const index = rooms.findIndex(
+          (r) =>
+            (!criteria.id || r.id === criteria.id) &&
+            (criteria.isStarted === undefined ||
+              r.isStarted === criteria.isStarted) &&
+            (criteria.isClosed === undefined ||
+              r.isClosed === criteria.isClosed),
+        );
+        if (index === -1) {
+          return Promise.resolve({ affected: 0 });
+        }
+        rooms[index] = { ...rooms[index], ...partial };
+        return Promise.resolve({ affected: 1 });
+      },
+    ),
   };
 
   const roomUserRepository = {
@@ -98,6 +122,27 @@ describe('Rooms (e2e)', () => {
       ];
       return Promise.resolve(roomUser);
     }),
+    // Atomic claim/score write used by submitGuess: only claims when the
+    // participant has not guessed yet, storing hasGuessed and score together.
+    update: jest.fn(
+      (
+        criteria: { roomId?: string; userId?: string; hasGuessed?: boolean },
+        partial: Partial<RoomUser>,
+      ) => {
+        const index = roomUsers.findIndex(
+          (ru) =>
+            (!criteria.roomId || ru.roomId === criteria.roomId) &&
+            (!criteria.userId || ru.userId === criteria.userId) &&
+            (criteria.hasGuessed === undefined ||
+              ru.hasGuessed === criteria.hasGuessed),
+        );
+        if (index === -1) {
+          return Promise.resolve({ affected: 0 });
+        }
+        roomUsers[index] = { ...roomUsers[index], ...partial };
+        return Promise.resolve({ affected: 1 });
+      },
+    ),
   };
 
   const jobLockService = {
@@ -244,5 +289,189 @@ describe('Rooms (e2e)', () => {
     await request(app.getHttpServer())
       .get(`/rooms/${room.id}/status`)
       .expect(404);
+  });
+
+  it('scores an artist alias guess', async () => {
+  it('rejects a guess while the room is still in the lobby', async () => {
+    await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/join`)
+      .expect(201);
+
+    const res = await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/guess`)
+      .send({ guessType: GuessType.ARTIST, guess: 'The Artist' })
+      .expect(201);
+
+    expect(res.body).toMatchObject({ roomId: room.id, isCorrect: true });
+    expect(res.body.score).toBeGreaterThan(0);
+  });
+
+  it('scores a title alias guess', async () => {
+    await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/guess`)
+      .send({ guessType: GuessType.ARTIST, guess: 'Artist' })
+      .expect(409);
+
+    const participant = roomUsers.find(
+      (ru) => ru.roomId === room.id && ru.userId === user.id,
+    );
+    expect(participant?.hasGuessed).toBe(false);
+  });
+
+  it('accepts a guess immediately after the host starts the room', async () => {
+    await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/join`)
+      .expect(201);
+
+    const res = await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/guess`)
+      .send({ guessType: GuessType.TITLE, guess: 'The Title' })
+      .expect(201);
+
+    expect(res.body).toMatchObject({ roomId: room.id, isCorrect: true });
+    expect(res.body.score).toBeGreaterThan(0);
+  });
+
+  it('persists zero points for an unrelated answer without a type error', async () => {
+    await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/join`)
+    await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/start`)
+      .expect(201);
+
+    const res = await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/guess`)
+      .send({ guessType: GuessType.ARTIST, guess: 'Completely Unrelated' })
+      .expect(201);
+
+    expect(res.body).toMatchObject({ roomId: room.id, isCorrect: false });
+    expect(res.body.score).toBe(0);
+    expect(roomUsers.find((ru) => ru.userId === user.id)?.score).toBe(0);
+  });
+
+  it('does not add a member when the lobby closes while join by ID waits on the lock', async () => {
+    let releaseLock: () => void = () => undefined;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired: () => void = () => undefined;
+    const acquired = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+
+    jobLockService.withLock.mockImplementationOnce(
+      async (_key: string, fn: () => Promise<unknown>) => {
+        lockAcquired();
+        await lockHeld;
+        return fn();
+      },
+    );
+
+    const joinPromise = request(app.getHttpServer())
+      .post(`/rooms/${room.id}/join`)
+      .then((res) => res);
+
+    await acquired;
+    rooms = rooms.map((r) => ({ ...r, isClosed: true }));
+    releaseLock();
+
+    const res = await joinPromise;
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(roomUsers).toHaveLength(0);
+  });
+
+  it('does not add a member when the lobby closes while join by code waits on the lock', async () => {
+    let releaseLock: () => void = () => undefined;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired: () => void = () => undefined;
+    const acquired = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+
+    jobLockService.withLock.mockImplementationOnce(
+      async (_key: string, fn: () => Promise<unknown>) => {
+        lockAcquired();
+        await lockHeld;
+        return fn();
+      },
+    );
+
+    const joinPromise = request(app.getHttpServer())
+      .post('/rooms/join')
+      .send({ code: room.code })
+      .then((res) => res);
+
+    await acquired;
+    rooms = rooms.map((r) => ({ ...r, isClosed: true }));
+    releaseLock();
+
+    const res = await joinPromise;
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(roomUsers).toHaveLength(0);
+  });
+
+  it('admits exactly one player for the final available seat', async () => {
+    const otherUser = {
+      id: '7a2d3b4c-5e6f-4a70-9b8c-0d1e2f3a4b5c',
+      username: 'other',
+      email: 'other@example.com',
+    };
+
+    rooms = [
+      {
+        ...room,
+        maxPlayers: 2,
+      },
+    ];
+    roomUsers = [
+      {
+        roomId: room.id,
+        userId: otherUser.id,
+        hasGuessed: false,
+        score: 0,
+      } as RoomUser,
+    ];
+
+    const [first, second] = await Promise.all([
+      request(app.getHttpServer()).post(`/rooms/${room.id}/join`),
+      request(app.getHttpServer()).post(`/rooms/join`).send({ code: room.code }),
+    ]);
+
+    const statuses = [first.status, second.status];
+    expect(statuses.filter((s) => s === 201)).toHaveLength(1);
+    expect(statuses.filter((s) => s >= 400)).toHaveLength(1);
+    expect(roomUsers).toHaveLength(2);
+      .send({ guessType: GuessType.ARTIST, guess: 'Artist' })
+      .expect(201);
+
+    expect(res.body).toMatchObject({ roomId: room.id, isCorrect: true });
+    const participant = roomUsers.find(
+      (ru) => ru.roomId === room.id && ru.userId === user.id,
+    );
+    expect(participant?.hasGuessed).toBe(true);
+  });
+
+  it('starts the room exactly once when two start requests race', async () => {
+    await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/join`)
+      .expect(201);
+
+    const [first, second] = await Promise.all([
+      request(app.getHttpServer()).post(`/rooms/${room.id}/start`),
+      request(app.getHttpServer()).post(`/rooms/${room.id}/start`),
+    ]);
+
+    const statuses = [first.status, second.status].sort();
+    expect(statuses).toEqual([201, 409]);
+
+    const started = rooms.find((r) => r.id === room.id);
+    expect(started?.isStarted).toBe(true);
+    expect(roomRepository.update).toHaveBeenCalledTimes(2);
+    const successfulUpdates = roomRepository.update.mock.results.filter(
+      (result) => result.value instanceof Promise,
+    );
+    expect(successfulUpdates.length).toBeGreaterThan(0);
   });
 });

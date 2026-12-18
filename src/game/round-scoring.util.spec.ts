@@ -1,5 +1,6 @@
 import {
   computeSpeedBonus,
+  computeStreakBonus,
   hintMultiplier,
   maxRoundPoints,
   scoreRound,
@@ -50,5 +51,61 @@ describe('round scoring', () => {
     expect(hintMultiplier(1)).toBe(0.75);
     expect(hintMultiplier(4)).toBe(0);
     expect(score({ hintsUsed: 1 }).points).toBe(113);
+  });
+
+  describe('streak bonus cap', () => {
+    it('returns zero for a zero streak', () => {
+      expect(computeStreakBonus(0)).toBe(0);
+    });
+
+    it('returns a finite integer at the boundary streak', () => {
+      const boundary = computeStreakBonus(5);
+      expect(Number.isInteger(boundary)).toBe(true);
+      expect(Number.isFinite(boundary)).toBe(true);
+    });
+
+    it('leaves the bonus unchanged past the cap', () => {
+      const atCap = computeStreakBonus(5);
+      expect(computeStreakBonus(6)).toBe(atCap);
+      expect(computeStreakBonus(50)).toBe(atCap);
+    });
+
+    it('returns a finite integer for every supported streak', () => {
+      for (let streak = 0; streak <= 20; streak += 1) {
+        const bonus = computeStreakBonus(streak);
+        expect(Number.isInteger(bonus)).toBe(true);
+        expect(Number.isFinite(bonus)).toBe(true);
+      }
+    });
+  });
+
+  describe('hint preview parity', () => {
+    it('previews 225 for an instant hard exact hit with one hint and no streak', () => {
+      const preview = maxRoundPoints(1, { difficulty: 'hard', streak: 0 });
+      expect(preview).toBe(225);
+      expect(
+        score({
+          basePoints: 100,
+          elapsedMs: 0,
+          hintsUsed: 1,
+          difficulty: 'hard',
+          streak: 0,
+        }).points,
+      ).toBe(225);
+    });
+
+    it('matches scoreRound across both hint levels', () => {
+      for (const hintsUsed of [0, 1]) {
+        const preview = maxRoundPoints(hintsUsed, { difficulty: 'hard', streak: 0 });
+        const actual = score({
+          basePoints: 100,
+          elapsedMs: 0,
+          hintsUsed,
+          difficulty: 'hard',
+          streak: 0,
+        }).points;
+        expect(preview).toBe(actual);
+      }
+    });
   });
 });
