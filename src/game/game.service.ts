@@ -270,6 +270,7 @@ export class GameLogicService {
       issuedAt.getTime() + GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS * 1000,
     );
 
+    const issuedDifficulty = await this.resolveIssuedDifficulty(lyricId);
     // The session check, the round insert and the session activity bump all
     // happen in one transaction so a session that expires or finishes
     // concurrently can never be left with an orphan round.
@@ -313,12 +314,19 @@ export class GameLogicService {
         dailyDate: dailyDate ?? null,
         issuedAt,
         expiresAt,
+        answerWindowSeconds: this.answerWindowSeconds,
+        issuedDifficulty,
         answerWindowSeconds,
         hintsUsed: 0,
         closedAt: null,
       }),
     );
 
+    if (sessionId) {
+      await this.touchSession(sessionId);
+    }
+
+    this.emitRoundStarted(round);
     const payload: RoundStartedPayload = {
       roundId: round.id,
       sessionId: round.sessionId ?? null,
@@ -506,6 +514,21 @@ export class GameLogicService {
 
     const lyric = await this.lyricsRepository.findOne({ where: { id: round.lyricId } });
 
+    // Difficulty is frozen at issuance so calibration edits made while the
+    // round is in play cannot change the multiplier for an identical answer.
+    // Pre-migration rows have no `issuedDifficulty`; fall back to the lyric's
+    // current difficulty (or 1 when the lyric is gone).
+    const difficulty =
+      round.issuedDifficulty ?? lyric?.difficulty ?? 1;
+
+    const score = scoreRound({
+      basePoints: result.points ?? 0,
+      isCorrect: result.isCorrect,
+      elapsedMs: now.getTime() - round.issuedAt.getTime(),
+      windowMs: round.answerWindowSeconds * 1000,
+      hintsUsed: round.hintsUsed,
+      difficulty,
+    });
     const scored: GuessResult = {
       ...result,
       points: score.points,
@@ -853,6 +876,11 @@ export class GameLogicService {
   /**
    * Scores a guess against a lyric without any round bookkeeping. Used by
    * {@link guessRound}; exposed for callers that only need the comparison.
+   *
+   * Stored aliases for the selected answer type are passed into the shared
+   * matcher so solo and daily guesses score exactly like tournament guesses.
+   * Only the aliases belonging to the answer type being guessed are passed:
+   * an artist alias can never earn title points, and vice versa.
    */
   async checkGuess(dto: LyricGuessDto): Promise<GuessResult> {
     const lyric = await this.lyricsRepository.findOne({
@@ -865,7 +893,14 @@ export class GameLogicService {
 
     const correctAnswer =
       dto.guessType === 'artist' ? lyric.artist : lyric.songTitle;
-    const { isCorrect, points } = matchGuess(dto.guessValue, correctAnswer);
+
+    const aliases = this.resolveAliasesForGuessType(lyric, dto.guessType);
+
+    const { isCorrect, points } = matchGuess(
+      dto.guessValue,
+      correctAnswer,
+      aliases,
+    );
 
     return {
       isCorrect,
@@ -875,6 +910,30 @@ export class GameLogicService {
         : `The correct answer was "${correctAnswer}".`,
       points,
     };
+  }
+
+  /**
+   * Returns the stored aliases that apply to the answer type being guessed.
+   * Title guesses only ever see `titleAliases`; artist guesses only ever see
+   * `artistAliases`.
+   */
+  private resolveAliasesForGuessType(
+    lyric: Lyrics,
+    guessType: 'artist' | 'songTitle',
+  ): string[] {
+    const raw =
+      guessType === 'artist'
+        ? (lyric as unknown as { artistAliases?: unknown }).artistAliases
+        : (lyric as unknown as { titleAliases?: unknown }).titleAliases;
+
+    if (!Array.isArray(raw)) {
+      return [];
+    }
+
+    return raw
+      .filter((alias): alias is string => typeof alias === 'string')
+      .map((alias) => alias.trim())
+      .filter((alias) => alias.length > 0);
   }
 
   /**
@@ -903,6 +962,11 @@ export class GameLogicService {
   /**
    * Issues rounds for several lyrics at once, in order. Used when a session
    * starts and every player needs their first lyric.
+   *
+   * All rounds are written through a single transaction: if any item fails,
+   * nothing is persisted and no start events are published. Start events are
+   * emitted only after the transaction commits, and the returned rounds are
+   * in the same order as `lyricIds`.
    */
   async issueRounds(
     userId: string,
@@ -913,10 +977,56 @@ export class GameLogicService {
       throw new BadRequestException('At least one lyric is required');
     }
 
-    const rounds: GameRound[] = [];
-    for (const lyricId of lyricIds) {
-      rounds.push(await this.issueRound(userId, lyricId, sessionId));
+    if (sessionId) {
+      await this.assertActiveParticipant(userId, sessionId);
     }
+
+    const issuedAt = new Date();
+    const expiresAt = new Date(
+      issuedAt.getTime() + GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS * 1000,
+    );
+    const answerWindowSeconds = this.answerWindowSeconds;
+
+    const difficulties = await this.resolveIssuedDifficulties(lyricIds);
+
+    const rounds = await this.roundRepository.manager.transaction(
+      async (manager) => {
+        const created: GameRound[] = [];
+
+        for (let i = 0; i < lyricIds.length; i += 1) {
+          const lyricId = lyricIds[i];
+          const entity = manager.create(GameRound, {
+            userId,
+            lyricId,
+            sessionId: sessionId ?? null,
+            dailyDate: null,
+            issuedAt,
+            expiresAt,
+            answerWindowSeconds,
+            issuedDifficulty: difficulties.get(lyricId) ?? 1,
+            hintsUsed: 0,
+            closedAt: null,
+          });
+
+          created.push(await manager.save(entity));
+        }
+
+        if (sessionId) {
+          await manager.update(
+            GameSession,
+            { id: sessionId },
+            { lastActivityAt: new Date() },
+          );
+        }
+
+        return created;
+      },
+    );
+
+    for (const round of rounds) {
+      this.emitRoundStarted(round);
+    }
+
     return rounds;
   }
 
@@ -934,7 +1044,14 @@ export class GameLogicService {
     return toGameLyric(lyric);
   }
 
-  /** Picks `count` distinct random lyrics for a player. */
+  /**
+   * Picks `count` distinct random lyrics for a player.
+   *
+   * The whole batch is fetched with a single bounded query (the same filters
+   * applied once, `ORDER BY RANDOM() LIMIT count`), so the number of queries
+   * does not grow with the requested size. When the pool is smaller than
+   * `count`, every available lyric is returned once.
+   */
   async getMultipleRandomLyrics(
     count: number,
     options: RandomLyricOptions = {},
@@ -943,20 +1060,18 @@ export class GameLogicService {
       throw new BadRequestException('count must be greater than zero');
     }
 
+    const qb = this.buildFilteredLyricQuery(options);
+    qb.orderBy('RANDOM()').limit(count);
+
+    const rows = await qb.getMany();
+
+    const seen = new Set<number>();
     const picked: GameLyric[] = [];
-    const excludeIds = new Set(options.excludeIds ?? []);
-
-    for (let i = 0; i < count; i += 1) {
-      const lyric = await this.pickRandomLyric({
-        ...options,
-        excludeIds: [...excludeIds],
-      });
-
-      if (!lyric) {
-        break;
+    for (const lyric of rows) {
+      if (seen.has(lyric.id)) {
+        continue;
       }
-
-      excludeIds.add(lyric.id);
+      seen.add(lyric.id);
       picked.push(toGameLyric(lyric));
     }
 
@@ -1044,6 +1159,32 @@ export class GameLogicService {
     return qb;
   }
 
+  /**
+   * Builds the filtered query including the player's seen-window exclusion.
+   * Shared by the single and batch pickers so both apply identical filters.
+   */
+  private buildFilteredLyricQuery(
+    options: RandomLyricOptions,
+  ): SelectQueryBuilder<Lyrics> {
+    const qb = this.buildLyricQuery(options);
+
+    if (options.userId) {
+      const windowDays = options.seenWindowDays ?? this.seenWindowDays;
+      const cutoff = new Date(
+        Date.now() - windowDays * 24 * 60 * 60 * 1000,
+      );
+      qb.andWhere(
+        `lyric.id NOT IN (
+           SELECT gr.lyric_id FROM game_rounds gr
+           WHERE gr.user_id = :seenUserId AND gr.issued_at >= :seenCutoff
+         )`,
+        { seenUserId: options.userId, seenCutoff: cutoff },
+      );
+    }
+
+    return qb;
+  }
+
   /** Resolves the genre filter, applying the player's preference if allowed. */
   private resolveGenre(options: RandomLyricOptions): string | undefined {
     if (options.genre) {
@@ -1063,8 +1204,35 @@ export class GameLogicService {
   private async pickRandomLyric(
     options: RandomLyricOptions,
   ): Promise<Lyrics | null> {
-    const qb = this.buildLyricQuery(options);
+    const qb = this.buildFilteredLyricQuery(options);
+    qb.orderBy('RANDOM()').limit(1);
+    return (await qb.getOne()) ?? null;
+  }
 
+  /**
+   * Reads the current difficulty of a lyric so it can be frozen on the round
+   * at issuance. Falls back to 1 when the lyric cannot be found.
+   */
+  private async resolveIssuedDifficulty(lyricId: number): Promise<number> {
+    const lyric = await this.lyricsRepository.findOne({
+      where: { id: lyricId },
+      select: ['id', 'difficulty'],
+    });
+    return lyric?.difficulty ?? 1;
+  }
+
+  /**
+   * Batch variant of {@link resolveIssuedDifficulty}: loads the difficulties
+   * for all requested lyrics in a single query.
+   */
+  private async resolveIssuedDifficulties(
+    lyricIds: number[],
+  ): Promise<Map<number, number>> {
+    const uniqueIds = [...new Set(lyricIds)];
+    const map = new Map<number, number>();
+
+    if (!uniqueIds.length) {
+      return map;
     if (options.userId) {
       const windowDays = options.seenWindowDays ?? this.seenWindowDays;
       const cutoff = new Date(
@@ -1085,8 +1253,16 @@ export class GameLogicService {
       );
     }
 
-    qb.orderBy('RANDOM()').limit(1);
-    return (await qb.getOne()) ?? null;
+    const lyrics = await this.lyricsRepository.find({
+      where: { id: In(uniqueIds) },
+      select: ['id', 'difficulty'],
+    });
+
+    for (const lyric of lyrics) {
+      map.set(lyric.id, lyric.difficulty ?? 1);
+    }
+
+    return map;
   }
 
   /**
@@ -1135,6 +1311,17 @@ export class GameLogicService {
     );
   }
 
+  /** Emits the round-started realtime event for an issued round. */
+  private emitRoundStarted(round: GameRound): void {
+    const payload: RoundStartedPayload = {
+      roundId: round.id,
+      sessionId: round.sessionId ?? null,
+      userId: round.userId,
+      issuedAt: round.issuedAt,
+      expiresAt: round.expiresAt,
+      answerWindowSeconds: round.answerWindowSeconds,
+    };
+    this.events.emit(RealtimeEvent.ROUND_STARTED, payload);
   /** Emits a realtime event, isolating downstream delivery failures. */
   private safeEmit(event: RealtimeEvent, payload: unknown): void {
     try {

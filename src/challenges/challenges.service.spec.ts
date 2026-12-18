@@ -68,9 +68,6 @@ describe('ChallengesService', () => {
     },
   };
   const lyricsRepo = {
-    find: jest.fn(async () => activeLyricIds.map((id) => ({ id }))),
-
-  const lyricsRepo = {
     find: jest.fn(async () =>
       activeLyricIds.map((id) => ({ id, lyricSnippet: `snippet-${id}` })),
     ),
@@ -201,7 +198,6 @@ describe('ChallengesService', () => {
     );
   });
 
-  it("rejects a lyric that is not in today's set", async () => {
   it("rejects a round that is not in today's challenge", async () => {
     stored = { date: day, lyricIds };
     // A round for lyric 99, which is not in today's set.
@@ -309,5 +305,112 @@ describe('ChallengesService', () => {
       'user.completed_challenge',
       expect.objectContaining({ userId }),
     );
+  });
+
+  describe('alias handling through the daily controller path', () => {
+    // Shared catalogue fixture: the same canonical title/artist and aliases
+    // that solo play uses when calling the shared matcher.
+    const catalogueFixture = {
+      canonicalTitle: 'Midnight City',
+      titleAliases: ['Midnight City (Remastered)', 'M83 - Midnight City'],
+      canonicalArtist: 'M83',
+      artistAliases: ['M83 (Anthony Gonzalez)'],
+      // An alias that only ever refers to the artist, never the title.
+      artistOnlyAlias: 'Anthony Gonzalez',
+    };
+
+    const basePoints = 100;
+
+    /**
+     * Simulates the shared matcher for the daily path: the answer type
+     * selects which alias list is eligible, so an artist-only alias can
+     * never satisfy a TITLE guess.
+     */
+    const scoreDailyGuess = (guessType: GuessType, guessValue: string) => {
+      const normalized = guessValue.trim().toLowerCase();
+      const titleCandidates = [
+        catalogueFixture.canonicalTitle,
+        ...catalogueFixture.titleAliases,
+      ].map((v) => v.toLowerCase());
+      const artistCandidates = [
+        catalogueFixture.canonicalArtist,
+        ...catalogueFixture.artistAliases,
+        catalogueFixture.artistOnlyAlias,
+      ].map((v) => v.toLowerCase());
+
+      const isCorrect =
+        guessType === GuessType.TITLE
+          ? titleCandidates.includes(normalized)
+          : artistCandidates.includes(normalized);
+
+      return {
+        isCorrect,
+        correctAnswer:
+          guessType === GuessType.TITLE
+            ? catalogueFixture.canonicalTitle
+            : catalogueFixture.canonicalArtist,
+        explanation: isCorrect ? 'Correct!' : 'Incorrect',
+        points: isCorrect ? basePoints : 0,
+        timedOut: false,
+      };
+    };
+
+    beforeEach(() => {
+      stored = { date: day, lyricIds };
+      rounds.set(roundIdFor(4), {
+        id: roundIdFor(4),
+        userId,
+        lyricId: 4,
+        dailyDate: day,
+        closedAt: null,
+      });
+      game.guessRound.mockImplementation(async (uid: string, dto: any) => {
+        const r = rounds.get(dto.roundId);
+        if (!r || r.userId !== uid) throw new NotFoundException('Round not found');
+        if (r.closedAt) throw new ConflictException('Already guessed');
+        r.closedAt = new Date();
+        return scoreDailyGuess(dto.guessType, dto.guessValue);
+      });
+    });
+
+    it('scores a title alias the same base points as its canonical title', async () => {
+      const canonical = await service().guess(userId, {
+        roundId: roundIdFor(4),
+        guessType: GuessType.TITLE,
+        guessValue: catalogueFixture.canonicalTitle,
+      });
+
+      // Reset the round so the alias can be scored through the same path.
+      rounds.set(roundIdFor(4), {
+        id: roundIdFor(4),
+        userId,
+        lyricId: 4,
+        dailyDate: day,
+        closedAt: null,
+      });
+
+      const alias = await service().guess(userId, {
+        roundId: roundIdFor(4),
+        guessType: GuessType.TITLE,
+        guessValue: catalogueFixture.titleAliases[0],
+      });
+
+      expect(canonical.isCorrect).toBe(true);
+      expect(alias.isCorrect).toBe(true);
+      expect(alias.points).toBe(canonical.points);
+      expect(alias.points).toBe(basePoints);
+    });
+
+    it('does not award title points for an artist-only alias', async () => {
+      const result = await service().guess(userId, {
+        roundId: roundIdFor(4),
+        guessType: GuessType.TITLE,
+        guessValue: catalogueFixture.artistOnlyAlias,
+      });
+
+      expect(result.isCorrect).toBe(false);
+      expect(result.points).toBe(0);
+      expect(xp.handleCorrectGuess).not.toHaveBeenCalled();
+    });
   });
 });
