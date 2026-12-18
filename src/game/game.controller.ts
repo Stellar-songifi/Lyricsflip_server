@@ -245,16 +245,17 @@ export class GameController {
   @Post('guess')
   @HttpCode(HttpStatus.OK)
   async checkGuess(
-    @Body(new ValidationPipe()) guessDto: GuessDto,
+    @Body(
+      new ValidationPipe({
+        transform: true,
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      }),
+    )
+    guessDto: GuessDto,
     @GetUser() user: User,
   ): Promise<GuessResultResponse> {
     this.logger.log(`Checking guess for round ${guessDto.roundId}`);
-
-    // Validate the guess
-    const validation = this.gameLogicService.validateGuess(guessDto.guessValue);
-    if (!validation.isValid) {
-      throw new BadRequestException(validation.reason);
-    }
 
     try {
       // The answer is only revealed here, after guessRound has closed the
@@ -269,6 +270,12 @@ export class GameController {
         speedBonus: result.speedBonus ?? 0,
         timedOut: result.timedOut ?? false,
         hintsUsed: result.hintsUsed ?? 0,
+        basePoints: result.basePoints,
+        hintPenalty: result.hintPenalty,
+        difficultyMultiplier: result.difficultyMultiplier,
+        difficulty: result.difficulty,
+        timeBonus: result.timeBonus,
+        finalScore: result.finalScore,
       };
     } catch (error) {
       this.logger.error('Error checking guess', error.stack);

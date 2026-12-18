@@ -19,13 +19,22 @@ export interface RoundScoreInput {
 }
 
 export interface RoundScore {
+  /** Final integer points awarded for the round. */
   points: number;
+  /** Alias of `points`, kept for clients that read the final total. */
+  finalPoints: number;
+  /** Points the answer earned on its own (exact or partial match). */
+  basePoints: number;
   speedBonus: number;
   /** Streak bonus awarded for the current streak. */
   streakBonus: number;
   /** Difficulty multiplier applied to the round. */
   difficultyMultiplier: number;
-  /** Points removed by hints. */
+  /** Unrounded pre-hint total: (basePoints + speedBonus) * difficultyMultiplier + streakBonus. */
+  rawScore: number;
+  /** Pre-hint total rounded to an integer. */
+  grossPoints: number;
+  /** Points removed by hints (grossPoints - points). */
   hintPenalty: number;
   /** The answer window had closed, so no points were earned. */
   timedOut: boolean;
@@ -134,9 +143,13 @@ export function scoreRound(input: RoundScoreInput): RoundScore {
   if (elapsedMs > windowMs) {
     return {
       points: 0,
+      finalPoints: 0,
+      basePoints: 0,
       speedBonus: 0,
       streakBonus: 0,
       difficultyMultiplier: multiplier,
+      rawScore: 0,
+      grossPoints: 0,
       hintPenalty: 0,
       timedOut: true,
     };
@@ -145,9 +158,13 @@ export function scoreRound(input: RoundScoreInput): RoundScore {
   if (!isCorrect) {
     return {
       points: 0,
+      finalPoints: 0,
+      basePoints: 0,
       speedBonus: 0,
       streakBonus: 0,
       difficultyMultiplier: multiplier,
+      rawScore: 0,
+      grossPoints: 0,
       hintPenalty: 0,
       timedOut: false,
     };
@@ -163,12 +180,20 @@ export function scoreRound(input: RoundScoreInput): RoundScore {
   );
   const points = Math.round(gross * hintMultiplier(hintsUsed));
   const hintPenalty = gross - points;
+  const rawScore = (basePoints + speedBonus) * multiplier + streakBonus;
+  const grossPoints = Math.round(rawScore);
+  const points = Math.round(grossPoints * hintMultiplier(hintsUsed));
+  const hintPenalty = grossPoints - points;
 
   return {
     points,
+    finalPoints: points,
+    basePoints,
     speedBonus,
     streakBonus,
     difficultyMultiplier: multiplier,
+    rawScore,
+    grossPoints,
     hintPenalty,
     timedOut: false,
   };

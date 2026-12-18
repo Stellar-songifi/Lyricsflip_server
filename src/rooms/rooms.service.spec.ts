@@ -199,6 +199,39 @@ describe('RoomsService', () => {
     });
   });
 
+  describe('room code retry exhaustion', () => {
+    it('throws one conflict with one diagnostic log when code generation is exhausted, then succeeds on a later attempt', async () => {
+      const loggerError = jest.spyOn(
+        (service as any).logger ?? console,
+        'error',
+      ).mockImplementation(() => undefined);
+
+      const generateSpy = jest
+        .spyOn(service as any, 'generateRoomCode')
+        .mockReturnValue('DUP123');
+
+      const conflictError = new ConflictException('Unable to generate a unique room code');
+      jest.spyOn(roomRepository, 'save').mockRejectedValue(conflictError);
+
+      await expect(service.create({ name: 'Test Room' } as any)).rejects.toThrow(
+        ConflictException,
+      );
+
+      expect(loggerError).toHaveBeenCalledTimes(1);
+      expect(generateSpy).toHaveBeenCalled();
+
+      const savedRoom = { ...mockRoom, code: 'NEW456' } as Room;
+      jest.spyOn(roomRepository, 'save').mockResolvedValue(savedRoom);
+      generateSpy.mockReturnValue('NEW456');
+
+      const result = await service.create({ name: 'Test Room' } as any);
+
+      expect(result).toEqual(savedRoom);
+      expect((result as any).code).toBe('NEW456');
+      expect(roomRepository.save).toHaveBeenCalled();
+    });
+  });
+
   describe('getRoomStatus', () => {
     it('should return room status with users', async () => {
       const result = await service.getRoomStatus(mockRoom.id, '1');

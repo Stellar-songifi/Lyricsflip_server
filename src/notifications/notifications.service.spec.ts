@@ -1,6 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { EventEmitter2 } from '@nestjs/event-emitter';
+import { getRepositoryToken } from '@nestjs/typeorm';
 import { NotificationsService } from './notifications.service';
+import { Notification } from './entities/notification.entity';
+import { RealtimeRoomsService } from '../realtime/realtime-rooms.service';
+import { RealtimePublisher } from '../realtime/realtime.publisher';
+import { PushService } from '../push/push.service';
 import { 
   CreateLevelUpNotificationDto, 
   CreateChallengeNotificationDto, 
@@ -10,8 +15,25 @@ import {
 describe('NotificationsService', () => {
   let service: NotificationsService;
   let eventEmitter: EventEmitter2;
+  let notificationRepository: {
+    save: jest.Mock;
+    find: jest.Mock;
+    delete: jest.Mock;
+  };
+  let realtimeRoomsService: { emitToUser: jest.Mock };
+  let realtimePublisher: { publish: jest.Mock };
+  let pushService: { sendPush: jest.Mock };
 
   beforeEach(async () => {
+    notificationRepository = {
+      save: jest.fn(async (entity) => entity),
+      find: jest.fn(async () => []),
+      delete: jest.fn(async () => ({ affected: 0 })),
+    };
+    realtimeRoomsService = { emitToUser: jest.fn() };
+    realtimePublisher = { publish: jest.fn() };
+    pushService = { sendPush: jest.fn() };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         NotificationsService,
@@ -20,6 +42,22 @@ describe('NotificationsService', () => {
           useValue: {
             emit: jest.fn(),
           },
+        },
+        {
+          provide: getRepositoryToken(Notification),
+          useValue: notificationRepository,
+        },
+        {
+          provide: RealtimeRoomsService,
+          useValue: realtimeRoomsService,
+        },
+        {
+          provide: RealtimePublisher,
+          useValue: realtimePublisher,
+        },
+        {
+          provide: PushService,
+          useValue: pushService,
         },
       ],
     }).compile();
@@ -30,6 +68,11 @@ describe('NotificationsService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  it('should resolve a single NotificationsService instance', () => {
+    const resolved = module.get<NotificationsService>(NotificationsService);
+    expect(resolved).toBe(service);
   });
 
   describe('emitLevelUpEvent', () => {

@@ -67,7 +67,10 @@ export const GAME_CONSTANTS = {
     MAX_GUESS_LENGTH: 200,
     MIN_GUESS_LENGTH: 1,
     SESSION_TIMEOUT_MINUTES: 30,
-    /** Hard expiry: past this a round can no longer be guessed at all. */
+    /**
+     * Hard expiry: at or past this timestamp a round can no longer be guessed
+     * at all. Play is rejected at the exact expiry timestamp.
+     */
     ROUND_TIMEOUT_SECONDS: 120,
     /**
      * Default answer window. A guess after it is still accepted (until
@@ -134,3 +137,36 @@ export const GAME_CONSTANTS = {
     MAX_LEVEL,
   },
 } as const;
+
+/**
+ * Single source of truth for the effective answer window, in seconds.
+ *
+ * The configured window can never exceed the hard round lifetime, so the
+ * countdown shown to clients can never promise more time than the server
+ * permits. Persisted deadlines and client metadata must both derive from this
+ * helper so they always agree.
+ */
+export function getEffectiveAnswerWindowSeconds(
+  configuredWindowSeconds: number = GAME_CONSTANTS.LIMITS.ROUND_ANSWER_WINDOW_SECONDS,
+): number {
+  return Math.min(configuredWindowSeconds, GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS);
+}
+
+/**
+ * Validates that the configured answer window does not exceed the round
+ * lifetime. Throws a clear error when the relationship is violated.
+ */
+export function validateAnswerWindowConfig(
+  configuredWindowSeconds: number = GAME_CONSTANTS.LIMITS.ROUND_ANSWER_WINDOW_SECONDS,
+): void {
+  if (
+    !Number.isFinite(configuredWindowSeconds) ||
+    configuredWindowSeconds <= 0 ||
+    configuredWindowSeconds > GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS
+  ) {
+    throw new Error(
+      `Invalid ROUND_ANSWER_WINDOW_SECONDS (${configuredWindowSeconds}): must be a positive number ` +
+        `no greater than ROUND_TIMEOUT_SECONDS (${GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS}).`,
+    );
+  }
+}

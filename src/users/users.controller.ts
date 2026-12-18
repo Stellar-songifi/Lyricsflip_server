@@ -105,6 +105,8 @@ export class UsersController {
   })
   getRank(@GetUser() user: User) {
     return this.usersService.getMyRank(user.id);
+  }
+
   /**
    * POST /users/me/push-subscriptions - Register a Web Push subscription
    * (VAPID) and/or an FCM/APNs device token for mobile push. Declared before

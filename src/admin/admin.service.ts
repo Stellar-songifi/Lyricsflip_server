@@ -13,7 +13,12 @@ import { LyricsService } from '../lyrics/lyrics.service';
 import { CreateLyricDto } from '../lyrics/dto/create-lyric.dto';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
-import { AdminLyricQueryDto, AdminUserQueryDto } from './dto/admin-query.dto';
+import {
+  AdminAnalyticsOverviewQueryDto,
+  AdminLyricAccuracyQueryDto,
+  AdminLyricQueryDto,
+  AdminUserQueryDto,
+} from './dto/admin-query.dto';
 import { parse } from 'csv-parse/sync';
 
 export type LyricsImportMode = 'create-only' | 'upsert';
@@ -122,7 +127,10 @@ export class AdminService {
     return { from: fromDate, to: toDate };
   }
 
-  async getAnalyticsOverview(from?: string, to?: string): Promise<AnalyticsOverview> {
+  async getAnalyticsOverview(
+    query: AdminAnalyticsOverviewQueryDto = {},
+  ): Promise<AnalyticsOverview> {
+    const { from, to } = query;
     const range = this.resolveRange(from, to);
     const cacheKey = `overview:${range.from.toISOString()}:${range.to.toISOString()}`;
     return this.cached(cacheKey, async () => {
@@ -158,10 +166,9 @@ export class AdminService {
   }
 
   async getLyricAccuracy(
-    sort: 'accuracy' | 'attempts' = 'accuracy',
-    from?: string,
-    to?: string,
+    query: AdminLyricAccuracyQueryDto = {},
   ): Promise<LyricAccuracyRow[]> {
+    const { sort = 'accuracy', from, to } = query;
     const range = this.resolveRange(from, to);
     const cacheKey = `lyrics:${sort}:${range.from.toISOString()}:${range.to.toISOString()}`;
     return this.cached(cacheKey, async () => {

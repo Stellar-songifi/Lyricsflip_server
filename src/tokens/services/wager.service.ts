@@ -6,12 +6,6 @@ import {
 } from '../../common/dto/paginated-response.dto';
 import { WagerViewDto } from '../dto/wager-view.dto';
 import { ErrorCode } from '../../common/exceptions/domain.exception';
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
-import { Wager } from '../entities/wager.entity';
-import { CreateWagerDto } from '../dto/create-wager.dto';
-import { DomainEvents } from '../../realtime/domain-events';
 import {
   Injectable,
   Logger,
@@ -69,9 +63,43 @@ export interface WagerResult {
     transaction: UnsignedTransaction;
   }>;
 }
-export type WagerTransitionResult =
-  | { ok: true; wager: Wager }
-  | { ok: false; reason: 'not_found' | 'conflict' };
+/**
+ * Persists a wager row. Kept as a module-level helper so persistence logic is
+ * not entangled with the in-flight settlement methods.
+ */
+function saveWager(
+  repository: Repository<Wager>,
+  wager: Wager,
+): Promise<Wager> {
+  return repository.save(wager);
+}
+
+/**
+ * Marks a wager as `SETTLING` with the chosen winner before any network call.
+ */
+function markSettling(
+  repository: Repository<Wager>,
+  wager: Wager,
+  winnerId: string,
+): Promise<Wager> {
+  wager.status = WagerStatus.SETTLING;
+  wager.winnerId = winnerId;
+  wager.settledAt = new Date();
+  return saveWager(repository, wager);
+}
+
+/**
+ * Returns a wager to `STAKED` so settlement can be retried.
+ */
+function returnToStaked(
+  repository: Repository<Wager>,
+  wager: Wager,
+  message: string,
+): Promise<Wager> {
+  wager.status = WagerStatus.STAKED;
+  wager.resultMessage = message;
+  return saveWager(repository, wager);
+}
 
 @Injectable()
 export class WagerService {
@@ -254,9 +282,6 @@ export class WagerService {
         message: `Failed to create wager: ${(error as Error).message}`,
       };
     }
-  async create(dto: CreateWagerDto): Promise<Wager> {
-    const wager = this.wagerRepository.create(dto);
-    return this.wagerRepository.save(wager);
   }
 
   async findById(id: string): Promise<Wager> {
@@ -267,12 +292,6 @@ export class WagerService {
     return wager;
   }
 
-  /**
-   * Conditionally transitions a wager to `staked` using a single UPDATE so
-   * concurrent callers cannot double-stake. Emits `wager.staked` after commit.
-   */
-  async stake(id: string): Promise<WagerTransitionResult> {
-    return this.transition(id, 'pending', 'staked', 'wager.staked');
   async confirmStake(
     sessionId: string,
     userId: string,
@@ -411,10 +430,7 @@ export class WagerService {
 
     try {
       // Step 1 — commit the intent before touching the network.
-      wager.status = WagerStatus.SETTLING;
-      wager.winnerId = winnerId;
-      wager.settledAt = new Date();
-      wager = await this.wagerRepository.save(wager);
+      wager = await markSettling(this.wagerRepository, wager, winnerId);
 
       // Step 2 — pay out, outside any database transaction.
       const payout = await this.tokenService.payout(
@@ -450,9 +466,11 @@ export class WagerService {
       if (!payout.success) {
         // The payout failed outright. Put the wager back so an operator can
         // retry rather than leaving it stuck in SETTLING.
-        wager.status = WagerStatus.STAKED;
-        wager.resultMessage = `Payout failed: ${payout.message}`;
-        wager = await this.wagerRepository.save(wager);
+        wager = await returnToStaked(
+          this.wagerRepository,
+          wager,
+          `Payout failed: ${payout.message}`,
+        );
 
         return { success: false, wager, message: wager.resultMessage };
       }
@@ -498,44 +516,55 @@ export class WagerService {
     }
 
     this.settlementTracker.begin(sessionId);
-  async settle(id: string): Promise<WagerTransitionResult> {
-    return this.transition(id, 'staked', 'settled', 'wager.settled');
-  }
-
-  private async transition(
-    id: string,
-    from: Wager['status'],
-    to: Wager['status'],
-    eventName: string,
-  ): Promise<WagerTransitionResult> {
-    const queryRunner = this.dataSource.createQueryRunner();
-    await queryRunner.connect();
-    await queryRunner.startTransaction();
 
     try {
-      const result = await queryRunner.manager
-        .createQueryBuilder()
-        .update(Wager)
-        .set({ status: to })
-        .where('id = :id', { id })
-        .andWhere('status = :from', { from })
-        .execute();
+      // Step 1 — commit the intent before touching the network.
+      wager.status = WagerStatus.SETTLING;
+      wager.winnerId = null;
+      wager.settledAt = new Date();
+      wager = await saveWager(this.wagerRepository, wager);
 
-      if (!result.affected) {
-        await queryRunner.rollbackTransaction();
-        const exists = await this.wagerRepository.findOne({ where: { id } });
-        return { ok: false, reason: exists ? 'conflict' : 'not_found' };
+      // Step 2 — refund both stakes, outside any database transaction.
+      const refund = await this.tokenService.refundEscrow(
+        this.contextFor(wager),
+      );
+
+      wager.settlementTxHash = refund.txHash ?? null;
+
+      if (refund.status === SettlementStatus.PENDING_SIGNATURE) {
+        wager.resultMessage =
+          'Refund transaction is awaiting a wallet signature.';
+        wager = await saveWager(this.wagerRepository, wager);
+
+        return {
+          success: true,
+          wager,
+          message: wager.resultMessage,
+          pendingSignatures: refund.unsignedTransaction
+            ? [
+                {
+                  userId: wager.playerAId,
+                  transaction: refund.unsignedTransaction,
+                },
+              ]
+            : undefined,
+        };
       }
 
-      const wager = await queryRunner.manager.findOne(Wager, { where: { id } });
-      if (!wager) {
-        await queryRunner.rollbackTransaction();
-        return { ok: false, reason: 'not_found' };
+      if (!refund.success) {
+        wager = await returnToStaked(
+          this.wagerRepository,
+          wager,
+          `Refund failed: ${refund.message}`,
+        );
+
+        return { success: false, wager, message: wager.resultMessage };
       }
 
+      // Step 3 — commit the observed outcome.
       wager.status = WagerStatus.REFUNDED;
       wager.resultMessage = 'Draw — both stakes refunded';
-      wager = await this.wagerRepository.save(wager);
+      wager = await saveWager(this.wagerRepository, wager);
 
       return { success: true, wager, message: wager.resultMessage };
     } finally {
@@ -563,9 +592,11 @@ export class WagerService {
 
     if (!wager.settlementTxHash) {
       // No transaction was ever recorded, so nothing can have landed.
-      wager.status = WagerStatus.STAKED;
-      wager.resultMessage = 'Settlement was never submitted; retry settlement.';
-      const saved = await this.wagerRepository.save(wager);
+      const saved = await returnToStaked(
+        this.wagerRepository,
+        wager,
+        'Settlement was never submitted; retry settlement.',
+      );
 
       return { success: false, wager: saved, message: saved.resultMessage };
     }
@@ -575,10 +606,11 @@ export class WagerService {
     );
 
     if (!confirmed) {
-      wager.status = WagerStatus.STAKED;
-      wager.resultMessage =
-        'Settlement transaction did not land; wager returned for retry.';
-      const saved = await this.wagerRepository.save(wager);
+      const saved = await returnToStaked(
+        this.wagerRepository,
+        wager,
+        'Settlement transaction did not land; wager returned for retry.',
+      );
 
       return { success: false, wager: saved, message: saved.resultMessage };
     }
@@ -704,24 +736,6 @@ export class WagerService {
     wager.status = WagerStatus.FAILED;
     wager.resultMessage = message;
     this.logger.warn(`Wager ${wager.sessionId} failed: ${message}`);
-    return this.wagerRepository.save(wager);
-  }
-      DomainEvents.queue(queryRunner, eventName, {
-        id: wager.id,
-        status: wager.status,
-        amount: wager.amount,
-      });
-
-      await queryRunner.commitTransaction();
-      DomainEvents.flush(queryRunner);
-
-      return { ok: true, wager };
-    } catch (error) {
-      await queryRunner.rollbackTransaction();
-      this.logger.error(`Failed to transition wager ${id} to ${to}`, error as Error);
-      throw error;
-    } finally {
-      await queryRunner.release();
-    }
+    return saveWager(this.wagerRepository, wager);
   }
 }
