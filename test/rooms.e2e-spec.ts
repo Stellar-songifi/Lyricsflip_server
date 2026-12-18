@@ -30,7 +30,9 @@ describe('Rooms (e2e)', () => {
     id: 1,
     lyricSnippet: 'a line from the song',
     artist: 'Artist',
+    artistAliases: ['The Artist', 'Artist Alias'],
     songTitle: 'Title',
+    titleAliases: ['The Title', 'Title Alias'],
     genre: Genre.Pop,
     decade: '2010',
     isActive: true,
@@ -289,11 +291,22 @@ describe('Rooms (e2e)', () => {
       .expect(404);
   });
 
+  it('scores an artist alias guess', async () => {
   it('rejects a guess while the room is still in the lobby', async () => {
     await request(app.getHttpServer())
       .post(`/rooms/${room.id}/join`)
       .expect(201);
 
+    const res = await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/guess`)
+      .send({ guessType: GuessType.ARTIST, guess: 'The Artist' })
+      .expect(201);
+
+    expect(res.body).toMatchObject({ roomId: room.id, isCorrect: true });
+    expect(res.body.score).toBeGreaterThan(0);
+  });
+
+  it('scores a title alias guess', async () => {
     await request(app.getHttpServer())
       .post(`/rooms/${room.id}/guess`)
       .send({ guessType: GuessType.ARTIST, guess: 'Artist' })
@@ -310,12 +323,126 @@ describe('Rooms (e2e)', () => {
       .post(`/rooms/${room.id}/join`)
       .expect(201);
 
+    const res = await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/guess`)
+      .send({ guessType: GuessType.TITLE, guess: 'The Title' })
+      .expect(201);
+
+    expect(res.body).toMatchObject({ roomId: room.id, isCorrect: true });
+    expect(res.body.score).toBeGreaterThan(0);
+  });
+
+  it('persists zero points for an unrelated answer without a type error', async () => {
+    await request(app.getHttpServer())
+      .post(`/rooms/${room.id}/join`)
     await request(app.getHttpServer())
       .post(`/rooms/${room.id}/start`)
       .expect(201);
 
     const res = await request(app.getHttpServer())
       .post(`/rooms/${room.id}/guess`)
+      .send({ guessType: GuessType.ARTIST, guess: 'Completely Unrelated' })
+      .expect(201);
+
+    expect(res.body).toMatchObject({ roomId: room.id, isCorrect: false });
+    expect(res.body.score).toBe(0);
+    expect(roomUsers.find((ru) => ru.userId === user.id)?.score).toBe(0);
+  });
+
+  it('does not add a member when the lobby closes while join by ID waits on the lock', async () => {
+    let releaseLock: () => void = () => undefined;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired: () => void = () => undefined;
+    const acquired = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+
+    jobLockService.withLock.mockImplementationOnce(
+      async (_key: string, fn: () => Promise<unknown>) => {
+        lockAcquired();
+        await lockHeld;
+        return fn();
+      },
+    );
+
+    const joinPromise = request(app.getHttpServer())
+      .post(`/rooms/${room.id}/join`)
+      .then((res) => res);
+
+    await acquired;
+    rooms = rooms.map((r) => ({ ...r, isClosed: true }));
+    releaseLock();
+
+    const res = await joinPromise;
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(roomUsers).toHaveLength(0);
+  });
+
+  it('does not add a member when the lobby closes while join by code waits on the lock', async () => {
+    let releaseLock: () => void = () => undefined;
+    const lockHeld = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let lockAcquired: () => void = () => undefined;
+    const acquired = new Promise<void>((resolve) => {
+      lockAcquired = resolve;
+    });
+
+    jobLockService.withLock.mockImplementationOnce(
+      async (_key: string, fn: () => Promise<unknown>) => {
+        lockAcquired();
+        await lockHeld;
+        return fn();
+      },
+    );
+
+    const joinPromise = request(app.getHttpServer())
+      .post('/rooms/join')
+      .send({ code: room.code })
+      .then((res) => res);
+
+    await acquired;
+    rooms = rooms.map((r) => ({ ...r, isClosed: true }));
+    releaseLock();
+
+    const res = await joinPromise;
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(roomUsers).toHaveLength(0);
+  });
+
+  it('admits exactly one player for the final available seat', async () => {
+    const otherUser = {
+      id: '7a2d3b4c-5e6f-4a70-9b8c-0d1e2f3a4b5c',
+      username: 'other',
+      email: 'other@example.com',
+    };
+
+    rooms = [
+      {
+        ...room,
+        maxPlayers: 2,
+      },
+    ];
+    roomUsers = [
+      {
+        roomId: room.id,
+        userId: otherUser.id,
+        hasGuessed: false,
+        score: 0,
+      } as RoomUser,
+    ];
+
+    const [first, second] = await Promise.all([
+      request(app.getHttpServer()).post(`/rooms/${room.id}/join`),
+      request(app.getHttpServer()).post(`/rooms/join`).send({ code: room.code }),
+    ]);
+
+    const statuses = [first.status, second.status];
+    expect(statuses.filter((s) => s === 201)).toHaveLength(1);
+    expect(statuses.filter((s) => s >= 400)).toHaveLength(1);
+    expect(roomUsers).toHaveLength(2);
       .send({ guessType: GuessType.ARTIST, guess: 'Artist' })
       .expect(201);
 
