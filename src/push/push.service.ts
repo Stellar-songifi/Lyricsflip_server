@@ -48,11 +48,15 @@ export class PushService {
       throw new Error('A webPush subscription or FCM/APNs token is required');
     }
 
+    const keys = dto.webPush?.keys
+      ? { p256dh: dto.webPush.keys.p256dh, auth: dto.webPush.keys.auth }
+      : { p256dh: '', auth: '' };
+
     const record: PushSubscriptionRecord = {
       id: `${userId}:${endpoint}`,
       userId,
       endpoint,
-      keys: dto.webPush?.keys ?? { p256dh: '', auth: '' },
+      keys,
       platform: dto.platform ?? 'web',
       fcmToken: dto.fcmToken,
       apnsToken: dto.apnsToken,

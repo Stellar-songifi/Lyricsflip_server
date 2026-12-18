@@ -35,7 +35,12 @@ import {
   GrantMockBalanceDto,
   GrantMockBalanceMode,
 } from './dto/grant-mock-balance.dto';
-import { AdminLyricQueryDto, AdminUserQueryDto } from './dto/admin-query.dto';
+import {
+  AdminAnalyticsQueryDto,
+  AdminLyricAnalyticsQueryDto,
+  AdminLyricQueryDto,
+  AdminUserQueryDto,
+} from './dto/admin-query.dto';
 import {
   AdminPlayerReportQueryDto,
   ResolvePlayerReportDto,
@@ -265,11 +270,10 @@ export class AdminController {
   @ApiQuery({ name: 'from', required: false, type: String })
   @ApiQuery({ name: 'to', required: false, type: String })
   @ApiResponse({ status: 200, description: 'Overview metrics.', type: Object })
-  getAnalyticsOverview(
-    @Query('from') from?: string,
-    @Query('to') to?: string,
-  ) {
-    return this.adminService.getAnalyticsOverview(from, to);
+  @ApiResponse({ status: 401, description: 'Unauthorized.', type: ErrorResponseDto })
+  @ApiResponse({ status: 403, description: 'Forbidden.', type: ErrorResponseDto })
+  getAnalyticsOverview(@Query() query: AdminAnalyticsQueryDto) {
+    return this.adminService.getAnalyticsOverview(query.from, query.to);
   }
 
   @Get('analytics/lyrics')
@@ -285,12 +289,14 @@ export class AdminController {
   })
   @ApiQuery({ name: 'limit', required: false, type: Number })
   @ApiResponse({ status: 200, description: 'Per-lyric stats.', type: [Object] })
-  getAnalyticsLyrics(
-    @Query('from') from?: string,
-    @Query('to') to?: string,
-    @Query('sort') sort?: string,
-    @Query('limit') limit?: string,
-  ) {
-    return this.adminService.getAnalyticsLyrics(from, to, sort, limit);
+  @ApiResponse({ status: 401, description: 'Unauthorized.', type: ErrorResponseDto })
+  @ApiResponse({ status: 403, description: 'Forbidden.', type: ErrorResponseDto })
+  getAnalyticsLyrics(@Query() query: AdminLyricAnalyticsQueryDto) {
+    return this.adminService.getAnalyticsLyrics(
+      query.from,
+      query.to,
+      query.sort,
+      query.limit,
+    );
   }
 }

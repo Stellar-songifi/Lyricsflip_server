@@ -14,11 +14,6 @@ import {
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
 import {
-  Logger,
-  NotFoundException,
-  UsePipes,
-  ValidationPipe,
-} from '@nestjs/common';
   HttpStatus,
   Logger,
   NotFoundException,
@@ -26,7 +21,6 @@ import {
   UsePipes,
   ValidationPipe,
 } from '@nestjs/common';
-import { Logger, NotFoundException, UsePipes } from '@nestjs/common';
 import { OnEvent } from '@nestjs/event-emitter';
 import { GameLogicService } from './game.service';
 import { RandomLyricOptionsDto } from './dto/random-lyrics-option.dto';
@@ -38,7 +32,6 @@ import { ConfigService } from '@nestjs/config';
 import { allowsWebSocketOrigin } from '../common/security/cors';
 import { RealtimeEvent } from '../realtime/realtime.events';
 import { WsRateLimiter } from '../common/websocket/ws-rate-limiter';
-import { WsConnectionLimiter } from '../common/websocket/ws-connection-limiter';
 import {
   WsConnectionLimiter,
   WS_MAX_HTTP_BUFFER_SIZE,
@@ -74,18 +67,7 @@ interface GameSession {
       ),
   }),
 )
-@UsePipes(socketValidationPipe)
 @WebSocketGateway({
-  cors: {
-    // Same allow-list as the HTTP API (FRONTEND_URL), evaluated per request.
-    origin: (
-      origin: string | undefined,
-      callback: (err: Error | null, allow?: boolean) => void,
-    ) => {
-      callback(null, allowsWebSocketOrigin(origin));
-    },
-    credentials: true,
-  },
   cors: socketCorsOptions,
   namespace: '/game',
 })
@@ -129,20 +111,6 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
   }
 
   async handleConnection(client: Socket) {
-    let userId: string;
-    let user: SocketUser;
-    try {
-      user = await authenticateSocket(
-        client,
-        this.jwtService,
-        this.configService,
-      );
-      userId = user.id;
-    } catch {
-      const authenticated = await authenticateSocket(client);
-      userId = authenticated.userId;
-      user = authenticated.user;
-    } catch (error) {
     // Authentication is handled by the shared io.use middleware, which sets
     // client.data.user/userId or rejects the handshake before we get here.
     registerSocketAuth(this.server);
@@ -150,10 +118,7 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
     if (!userId) {
       this.logger.warn(`Rejected unauthenticated connection: ${client.id}`);
       client.emit('error', {
-        code:
-          error instanceof DomainException
-            ? error.code
-            : ErrorCode.UNAUTHORIZED,
+        code: ErrorCode.UNAUTHORIZED,
         message: 'Unauthorized',
       });
       client.disconnect(true);
@@ -329,24 +294,28 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
         });
         return;
       }
-    const session = this.sessions.get(client.id);
-    if (!session) {
-      client.emit('error', { message: 'Session not found' });
-      return;
-    }
-    if (!session.currentRoundId) {
-      client.emit('error', { message: 'No active round' });
-      return;
-    }
 
-    try {
-      const result = await this.gameLogicService.submitGuess(
+      // Forward the validated DTO exactly once to the scoring path.
+      const result = await this.gameLogicService.guessRound(
         session.playerId,
-        session.currentRoundId,
-        guessDto.guess,
+        { ...guessDto, roundId },
       );
       session.currentRoundId = undefined;
-      client.emit('guessResult', result);
+
+      // Emit the same score breakdown as the HTTP GuessResultResponse so
+      // clients can reconcile the final integer from every component.
+      client.emit('guessResult', {
+        correct: result.correct,
+        basePoints: result.basePoints,
+        speedBonus: result.speedBonus,
+        streakBonus: result.streakBonus,
+        difficultyMultiplier: result.difficultyMultiplier,
+        hintPenalty: result.hintPenalty,
+        grossPoints: result.grossPoints,
+        finalPoints: result.finalPoints,
+        timedOut: result.timedOut,
+        hintsUsed: result.hintsUsed,
+      });
     } catch (error) {
       if (error instanceof DomainException) throw error;
       this.logger.error(
@@ -418,12 +387,6 @@ export class GameGateway implements OnGatewayConnection, OnGatewayDisconnect {
         code: ErrorCode.NOT_FOUND,
         message: 'Session not found',
       });
-      if (error instanceof WsException) {
-        client.emit('error', error.getError());
-        return;
-      }
-      this.logger.error('Error handling guess submission', error.stack);
-      client.emit('error', { message: 'Failed to submit guess' });
     }
   }
 }

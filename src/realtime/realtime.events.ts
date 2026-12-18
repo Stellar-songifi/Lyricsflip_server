@@ -28,6 +28,7 @@ export const realtimeRooms = {
   user: (userId: string) => `user:${userId}`,
   session: (sessionId: string) => `session:${sessionId}`,
   room: (roomId: string) => `room:${roomId}`,
+  spectate: (sessionId: string) => `spectate:${sessionId}`,
 };
 
 export interface PlayerJoinedPayload {
@@ -87,6 +88,24 @@ export interface WagerSettledPayload {
   totalPotStroops: string;
 }
 
+export interface UserSessionsRevokedPayload {
+  userId: string;
+  reason?: string;
+  revokedAt?: Date;
+}
+
+export interface MatchFoundPayload {
+  matchId: string;
+  sessionId: string;
+  playerIds: string[];
+}
+
+export interface TournamentBracketUpdatedPayload {
+  tournamentId: string;
+  round?: number;
+  updatedAt?: Date;
+}
+
 /** Payload of the `connected` handshake event, carrying the contract version. */
 export interface ConnectedPayload {
   protocolVersion: number;
@@ -136,10 +155,15 @@ export interface SessionInfoPayload {
  */
 export interface ServerToClientEvents {
   connected: (payload: ConnectedPayload) => void;
+  'user.sessions_revoked': (payload: UserSessionsRevokedPayload) => void;
   'session.player_joined': (payload: PlayerJoinedPayload) => void;
   'round.started': (payload: RoundStartedPayload) => void;
   'round.ended': (payload: RoundEndedPayload) => void;
   'session.completed': (payload: SessionCompletedPayload) => void;
+  'match.found': (payload: MatchFoundPayload) => void;
+  'tournament.bracket_updated': (
+    payload: TournamentBracketUpdatedPayload,
+  ) => void;
   'wager.staked': (payload: WagerStakedPayload) => void;
   'wager.settled': (payload: WagerSettledPayload) => void;
   newLyric: (payload: NewLyricPayload) => void;
@@ -159,4 +183,31 @@ export interface InterServerEvents {}
 
 export interface SocketData {
   userId?: string;
+}
+
+/**
+ * In-process event bus contract. Producers emit under `RealtimeEvent` names and
+ * the gateway subscribes to the same names, so there is a single vocabulary.
+ */
+export interface RealtimeEventPayloads {
+  [RealtimeEvent.USER_SESSIONS_REVOKED]: UserSessionsRevokedPayload;
+  [RealtimeEvent.PLAYER_JOINED]: PlayerJoinedPayload;
+  [RealtimeEvent.ROUND_STARTED]: RoundStartedPayload;
+  [RealtimeEvent.ROUND_ENDED]: RoundEndedPayload;
+  [RealtimeEvent.SESSION_COMPLETED]: SessionCompletedPayload;
+  [RealtimeEvent.MATCH_FOUND]: MatchFoundPayload;
+  [RealtimeEvent.TOURNAMENT_BRACKET_UPDATED]: TournamentBracketUpdatedPayload;
+  [RealtimeEvent.WAGER_STAKED]: WagerStakedPayload;
+  [RealtimeEvent.WAGER_SETTLED]: WagerSettledPayload;
+}
+
+/** Injection token for the in-process realtime event publisher. */
+export const REALTIME_PUBLISHER = Symbol('REALTIME_PUBLISHER');
+
+/** Minimal publisher surface used by services that raise realtime events. */
+export interface RealtimePublisher {
+  publish<E extends RealtimeEvent>(
+    event: E,
+    payload: RealtimeEventPayloads[E],
+  ): void;
 }

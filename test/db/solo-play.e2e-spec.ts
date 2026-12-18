@@ -168,5 +168,85 @@ describe('Solo play (e2e, real Postgres)', () => {
         result.titlePoints ?? result.breakdown?.title ?? result.points ?? 0;
       expect(Number(titlePoints)).toBe(0);
     });
+  it('closes a solo round exactly once under simultaneous submissions', async () => {
+    const lyric = await request(app.getHttpServer())
+      .get('/game/lyric')
+      .set(auth())
+      .expect(200);
+
+    const roundId = lyric.body.roundId ?? lyric.body.round_id ?? lyric.body.id;
+    const guessText =
+      lyric.body.answer ?? lyric.body.title ?? lyric.body.trackTitle ?? 'unknown';
+
+    const [first, second] = await Promise.all([
+      request(app.getHttpServer())
+        .post('/game/guess')
+        .set(auth())
+        .send({ roundId, guess: guessText }),
+      request(app.getHttpServer())
+        .post('/game/guess')
+        .set(auth())
+        .send({ roundId, guess: guessText }),
+    ]);
+
+    const statuses = [first.status, second.status].sort((a, b) => a - b);
+    expect(statuses[0]).toBe(201);
+    expect(statuses[1]).toBe(409);
+
+    const closedRows = await dataSource.query(
+      'SELECT COUNT(*)::int AS count FROM game_rounds WHERE id = $1 AND "closedAt" IS NOT NULL',
+      [roundId],
+    );
+    expect(closedRows[0].count).toBe(1);
+  });
+
+  it('leaves the round retryable when the referral insert fails', async () => {
+    const lyric = await request(app.getHttpServer())
+      .get('/game/lyric')
+      .set(auth())
+      .expect(200);
+
+    const roundId = lyric.body.roundId ?? lyric.body.round_id ?? lyric.body.id;
+    const guessText =
+      lyric.body.answer ?? lyric.body.title ?? lyric.body.trackTitle ?? 'unknown';
+
+    await dataSource.query(
+      `CREATE OR REPLACE FUNCTION fail_referral_insert() RETURNS trigger AS $$
+       BEGIN
+         RAISE EXCEPTION 'injected referral failure';
+       END;
+       $$ LANGUAGE plpgsql;`,
+    );
+    await dataSource.query(
+      `CREATE TRIGGER fail_referral_insert_trigger
+       BEFORE INSERT ON referrals
+       FOR EACH ROW EXECUTE FUNCTION fail_referral_insert();`,
+    );
+
+    try {
+      const failed = await request(app.getHttpServer())
+        .post('/game/guess')
+        .set(auth())
+        .send({ roundId, guess: guessText });
+
+      expect(failed.status).toBeGreaterThanOrEqual(400);
+
+      const openRows = await dataSource.query(
+        'SELECT COUNT(*)::int AS count FROM game_rounds WHERE id = $1 AND "closedAt" IS NULL',
+        [roundId],
+      );
+      expect(openRows[0].count).toBe(1);
+    } finally {
+      await dataSource.query('DROP TRIGGER IF EXISTS fail_referral_insert_trigger ON referrals');
+      await dataSource.query('DROP FUNCTION IF EXISTS fail_referral_insert()');
+    }
+
+    const retry = await request(app.getHttpServer())
+      .post('/game/guess')
+      .set(auth())
+      .send({ roundId, guess: guessText })
+      .expect(201);
+
+    expect(retry.body).toBeDefined();
   });
 });
