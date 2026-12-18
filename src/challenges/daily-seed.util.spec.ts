@@ -1,5 +1,7 @@
 import {
   currentDailyStreak,
+  dailySeed,
+  pickDailyLyrics,
   pickDeterministic,
   utcDay,
 } from './daily-seed.util';
@@ -18,6 +20,48 @@ describe('daily seed', () => {
   it('picks a different set on a different day', () => {
     expect(pickDeterministic(pool, 10, '2026-09-26')).not.toEqual(
       pickDeterministic(pool, 10, '2026-09-27'),
+    );
+  });
+
+  it('returns the same ordered set for a fixed seed regardless of input order', () => {
+    const seed = '2026-09-26';
+    const expected = pickDeterministic(pool, 10, seed);
+
+    const shuffled = [...pool];
+    let state = 42;
+    for (let i = shuffled.length - 1; i > 0; i--) {
+      state = (state * 1103515245 + 12345) & 0x7fffffff;
+      const j = state % (i + 1);
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+
+    expect(pickDeterministic(shuffled, 10, seed)).toEqual(expected);
+  });
+
+  it('produces a stable daily seed for a fixed salt and day', () => {
+    expect(dailySeed('salt-a', '2026-09-26')).toBe(
+      dailySeed('salt-a', '2026-09-26'),
+    );
+    expect(dailySeed('salt-a', '2026-09-26')).not.toBe(
+      dailySeed('salt-b', '2026-09-26'),
+    );
+    expect(dailySeed('salt-a', '2026-09-26')).not.toBe(
+      dailySeed('salt-a', '2026-09-27'),
+    );
+  });
+
+  it('picks the same daily lyrics for a fixed salt and day regardless of pool order', () => {
+    const forward = pickDailyLyrics(pool, 10, 'salt-a', '2026-09-26');
+    const reversed = pickDailyLyrics(
+      [...pool].reverse(),
+      10,
+      'salt-a',
+      '2026-09-26',
+    );
+
+    expect(forward).toEqual(reversed);
+    expect(forward).toEqual(
+      pickDailyLyrics(pool, 10, 'salt-a', '2026-09-26'),
     );
   });
 

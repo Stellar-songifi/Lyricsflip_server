@@ -68,9 +68,6 @@ describe('ChallengesService', () => {
     },
   };
   const lyricsRepo = {
-    find: jest.fn(async () => activeLyricIds.map((id) => ({ id }))),
-
-  const lyricsRepo = {
     find: jest.fn(async () =>
       activeLyricIds.map((id) => ({ id, lyricSnippet: `snippet-${id}` })),
     ),
@@ -123,11 +120,13 @@ describe('ChallengesService', () => {
 
   const xp = { handleCorrectGuess: jest.fn() };
   const events = { emit: jest.fn() };
-  const config = { get: jest.fn((key: string) => {
-    if (key === 'DAILY_CHALLENGE_SALT') return 'test-salt';
-    if (key === 'NODE_ENV') return 'test';
-    return undefined;
-  })};
+  const config = {
+    get: jest.fn((key: string) => {
+      if (key === 'DAILY_CHALLENGE_SALT') return 'test-salt';
+      if (key === 'NODE_ENV') return 'test';
+      return undefined;
+    }),
+  };
 
   const service = () =>
     new ChallengesService(
@@ -201,7 +200,6 @@ describe('ChallengesService', () => {
     );
   });
 
-  it("rejects a lyric that is not in today's set", async () => {
   it("rejects a round that is not in today's challenge", async () => {
     stored = { date: day, lyricIds };
     // A round for lyric 99, which is not in today's set.
@@ -309,5 +307,100 @@ describe('ChallengesService', () => {
       'user.completed_challenge',
       expect.objectContaining({ userId }),
     );
+  });
+
+  it('produces the same ordered set for a fixed seed regardless of pool order', async () => {
+    const first = await service().getDailyLyricIds(day);
+    const firstOrder = [...stored.lyricIds];
+
+    // Reset stored row and shuffle the pool order.
+    stored = undefined;
+    activeLyricIds = [15, 4, 8, 3, 2, 1];
+    const second = await service().getDailyLyricIds(day);
+
+    expect(second).toEqual(first);
+    expect(stored.lyricIds).toEqual(firstOrder);
+  });
+
+  it('concurrent first requests persist and return the same date row', async () => {
+    const [a, b] = await Promise.all([
+      service().getDailyLyricIds(day),
+      service().getDailyLyricIds(day),
+    ]);
+
+    expect(a).toEqual(b);
+    expect(stored.date).toBe(day);
+    expect(challengeRepo.createQueryBuilder).toHaveBeenCalled();
+  });
+
+  it('records zero points for a late correct guess under the configured window', async () => {
+    stored = { date: day, lyricIds };
+    rounds.set(roundIdFor(4), { id: roundIdFor(4), userId, lyricId: 4, dailyDate: day, closedAt: null });
+
+    game.guessRound.mockResolvedValueOnce({
+      isCorrect: true,
+      correctAnswer: 'Artist',
+      explanation: 'Too late',
+      points: 0,
+      timedOut: true,
+    });
+
+    const result = await service().guess(userId, {
+      roundId: roundIdFor(4),
+      guessType: GuessType.ARTIST,
+      guessValue: 'Artist',
+    });
+
+    expect(result.points).toBe(0);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ lyricId: 4, points: 0 });
+    expect(xp.handleCorrectGuess).not.toHaveBeenCalled();
+  });
+
+  it('matches the solo scorer for an in-window hit with identical inputs', async () => {
+    stored = { date: day, lyricIds };
+    rounds.set(roundIdFor(4), { id: roundIdFor(4), userId, lyricId: 4, dailyDate: day, closedAt: null });
+
+    const solo = await game.checkGuess({ lyricId: 4, guessType: GuessType.ARTIST, guessValue: 'Artist' });
+    const daily = await service().guess(userId, {
+      roundId: roundIdFor(4),
+      guessType: GuessType.ARTIST,
+      guessValue: 'Artist',
+    });
+
+    expect(daily.points).toBe(solo.points);
+    expect(daily.isCorrect).toBe(solo.isCorrect);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0]).toMatchObject({ lyricId: 4, points: solo.points });
+  });
+
+  it('recovers to exactly one attempt when attempt insert fails after scoring', async () => {
+    stored = { date: day, lyricIds };
+    rounds.set(roundIdFor(4), { id: roundIdFor(4), userId, lyricId: 4, dailyDate: day, closedAt: null });
+
+    const insertSpy = jest
+      .spyOn(attemptRepo, 'insert')
+      .mockRejectedValueOnce(new Error('insert failed'));
+
+    await expect(
+      service().guess(userId, {
+        roundId: roundIdFor(4),
+        guessType: GuessType.ARTIST,
+        guessValue: 'Artist',
+      }),
+    ).rejects.toThrow();
+
+    insertSpy.mockRestore();
+
+    // Recovery: retry the same round; the round must not be stuck closed without an attempt.
+    const recovered = await service().guess(userId, {
+      roundId: roundIdFor(4),
+      guessType: GuessType.ARTIST,
+      guessValue: 'Artist',
+    });
+
+    expect(recovered).toBeDefined();
+    expect(attempts.filter((a) => a.lyricId === 4)).toHaveLength(1);
+    expect(rounds.get(roundIdFor(4))?.closedAt).toBeTruthy();
   });
 });

@@ -221,9 +221,6 @@ export const envValidationSchema = Joi.object({
     then: Joi.string().min(16).required(),
     otherwise: Joi.string().optional().allow(''),
   }),
-  // Salt for the daily challenge derivation (R3-51). Required in production
-  // (see ProductionSafetyCheck).
-  DAILY_CHALLENGE_SALT: Joi.string().optional().allow(''),
   // Number of app instances expected to run behind the load balancer. When
   // greater than 1, REDIS_URL is required so caches/rate limits are shared
   // (R3-46, R3-47; see ProductionSafetyCheck).
