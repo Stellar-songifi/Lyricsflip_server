@@ -417,7 +417,8 @@ export class RoomsService {
 
   /**
    * Get a paginated list of open (lobby) rooms.
-   * Only returns rooms that are not closed and not expired.
+   * Only returns rooms that are joinable: not closed, not expired, still in
+   * the lobby lifecycle state, and with at least one free seat.
    */
   async findOpenRooms(
     limit: number = 20,
@@ -429,7 +430,12 @@ export class RoomsService {
       .leftJoinAndSelect('room.lyric', 'lyric')
       .where('room.isClosed = :isClosed', { isClosed: false })
       .andWhere('(room.expiresAt IS NULL OR room.expiresAt > :now)', { now })
+      .andWhere('room.status = :status', { status: RoomStatus.LOBBY })
+      .andWhere(
+        '(SELECT COUNT(*) FROM room_users ru WHERE ru."roomId" = room.id) < room."maxPlayers"',
+      )
       .orderBy('room.createdAt', 'DESC')
+      .addOrderBy('room.id', 'DESC')
       .take(limit)
       .skip(offset);
 
