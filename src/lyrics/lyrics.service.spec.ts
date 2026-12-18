@@ -7,11 +7,13 @@ import { User } from '../users/entities/user.entity';
 import { CreateLyricsDto } from './dto/create-lyrics.dto';
 import { UpdateLyricsDto } from './dto/update-lyrics.dto';
 import { cacheConfig } from '../config/cache.config';
+import { DataSource } from 'typeorm';
 
 describe('LyricsService', () => {
   let service: LyricsService;
   let mockRepository: any;
   let mockCacheManager: any;
+  let mockDataSource: any;
 
   const mockUser: User = {
     id: '1',
@@ -61,6 +63,10 @@ describe('LyricsService', () => {
       del: jest.fn(),
     };
 
+    mockDataSource = {
+      transaction: jest.fn(async (cb: any) => cb({} as any)),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         LyricsService,
@@ -71,6 +77,10 @@ describe('LyricsService', () => {
         {
           provide: CACHE_MANAGER,
           useValue: mockCacheManager,
+        },
+        {
+          provide: DataSource,
+          useValue: mockDataSource,
         },
       ],
     }).compile();
@@ -84,13 +94,13 @@ describe('LyricsService', () => {
 
   describe('create', () => {
     it('should create lyrics and clear cache', async () => {
-      const createDto: CreateLyricsDto = {
+      const createDto = {
         content: 'New lyrics',
         artist: 'New Artist',
         songTitle: 'New Song',
         genre: 'Hip-Hop' as any,
         decade: 2023,
-      };
+      } as unknown as CreateLyricsDto;
 
       mockRepository.create.mockReturnValue(mockLyrics);
       mockRepository.save.mockResolvedValue(mockLyrics);
@@ -98,11 +108,16 @@ describe('LyricsService', () => {
       const result = await service.create(createDto, mockUser);
 
       expect(result).toEqual(mockLyrics);
-      expect(mockRepository.create).toHaveBeenCalledWith({
-        ...createDto,
-        decade: '2023',
-        createdBy: mockUser,
-      });
+      // lyricSnippet is derived from content; content is then nulled out.
+      expect(mockRepository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          artist: 'New Artist',
+          songTitle: 'New Song',
+          content: null,
+          decade: '2023s',
+          createdBy: mockUser,
+        }),
+      );
       expect(mockRepository.save).toHaveBeenCalled();
     });
   });
@@ -114,7 +129,10 @@ describe('LyricsService', () => {
       const result = await service.findOne(1);
 
       expect(result).toEqual(mockLyrics);
-      expect(mockCacheManager.get).toHaveBeenCalledWith('lyrics:1');
+      // The key is namespaced with the current version (0 when unset).
+      expect(mockCacheManager.get).toHaveBeenCalledWith(
+        expect.stringContaining('lyrics:1'),
+      );
       expect(mockRepository.findOne).not.toHaveBeenCalled();
     });
 
@@ -125,12 +143,18 @@ describe('LyricsService', () => {
       const result = await service.findOne(1);
 
       expect(result).toEqual(mockLyrics);
-      expect(mockCacheManager.get).toHaveBeenCalledWith('lyrics:1');
+      expect(mockCacheManager.get).toHaveBeenCalledWith(
+        expect.stringContaining('lyrics:1'),
+      );
       expect(mockRepository.findOne).toHaveBeenCalledWith({
         where: { id: 1, isActive: true },
         relations: ['createdBy'],
       });
-      expect(mockCacheManager.set).toHaveBeenCalledWith('lyrics:1', mockLyrics, cacheConfig.lyricsTTL);
+      expect(mockCacheManager.set).toHaveBeenCalledWith(
+        expect.stringContaining('lyrics:1'),
+        mockLyrics,
+        cacheConfig.lyricsTtlMs,
+      );
     });
   });
 
@@ -154,7 +178,7 @@ describe('LyricsService', () => {
       expect(mockCacheManager.set).toHaveBeenCalledWith(
         'random_lyrics:1:Pop:2020',
         [mockLyrics],
-        Math.floor(cacheConfig.lyricsTTL / 4),
+        cacheConfig.randomLyricsTtlMs,
       );
     });
   });
@@ -180,32 +204,215 @@ describe('LyricsService', () => {
         where: { genre: 'Pop', isActive: true },
         relations: ['createdBy'],
       });
-      expect(mockCacheManager.set).toHaveBeenCalledWith('lyrics_by_genre:Pop', [mockLyrics], cacheConfig.lyricsTTL);
+      expect(mockCacheManager.set).toHaveBeenCalledWith('lyrics_by_genre:Pop', [mockLyrics], cacheConfig.lyricsTtlMs);
     });
   });
 
-  describe('clearCache', () => {
-    it('should clear cache without errors', async () => {
-      const consoleSpy = jest.spyOn(console, 'log').mockImplementation();
-      
-      await service.clearCache();
+  describe('cache invalidation (against a working in-memory cache)', () => {
+    let store: Map<string, unknown>;
+    let row: Lyrics;
+    let svc: LyricsService;
 
-      expect(consoleSpy).toHaveBeenCalledWith(
-        'Cache clear requested - implement pattern-based deletion for production',
-      );
-      consoleSpy.mockRestore();
+    beforeEach(() => {
+      store = new Map();
+      row = { ...mockLyrics, isActive: true, artist: 'Old Artist' } as Lyrics;
+
+      const cache = {
+        get: jest.fn(async (key: string) => store.get(key)),
+        set: jest.fn(async (key: string, value: unknown) => {
+          store.set(key, value);
+        }),
+        del: jest.fn(async (key: string) => {
+          store.delete(key);
+        }),
+      };
+
+      // A tiny fake table holding one lyric, so reads reflect writes.
+      const active = () => (row.isActive ? [{ ...row }] : []);
+      const repo = {
+        findOne: jest.fn(async ({ where }: any) =>
+          where.id === row.id && row.isActive ? { ...row } : null,
+        ),
+        find: jest.fn(async () => active()),
+        save: jest.fn(async (lyric: Lyrics) => {
+          row = { ...lyric };
+          return { ...row };
+        }),
+        createQueryBuilder: jest.fn(() => {
+          const qb: any = {};
+          for (const m of ['leftJoinAndSelect', 'where', 'andWhere', 'orderBy', 'limit']) {
+            qb[m] = () => qb;
+          }
+          qb.getCount = async () => active().length;
+          qb.getMany = async () => active();
+          return qb;
+        }),
+      };
+
+      svc = new LyricsService(repo as any, cache as any, mockDataSource as any);
     });
-  });
 
-  describe('getCacheStats', () => {
-    it('should return cache statistics', async () => {
-      const stats = await service.getCacheStats();
+    const readAll = async () => ({
+      one: await svc.findOne(1),
+      category: await svc.getLyricsByCategory('genre', 'Pop'),
+      random: await svc.getRandomLyrics(1, 'Pop'),
+    });
 
-      expect(stats).toEqual({
-        keys: 0,
-        ttl: cacheConfig.lyricsTTL,
-        memoryUsage: 'Unknown',
+    it('serves the new data from every read after an update', async () => {
+      const before = await readAll();
+      expect(before.one.artist).toBe('Old Artist');
+      expect(store.size).toBe(3);
+
+      await svc.update(1, { artist: 'New Artist' } as UpdateLyricsDto, mockUser);
+
+      const after = await readAll();
+      expect(after.one.artist).toBe('New Artist');
+      expect(after.category[0].artist).toBe('New Artist');
+      expect(after.random[0].artist).toBe('New Artist');
+    });
+
+    it('stops serving a lyric from every read after it is removed', async () => {
+      await readAll();
+
+      await svc.remove(1);
+
+      await expect(svc.findOne(1)).rejects.toThrow('Lyrics not found');
+      expect(await svc.getLyricsByCategory('genre', 'Pop')).toEqual([]);
+      expect(await svc.getRandomLyrics(1, 'Pop')).toEqual([]);
+    });
+
+    it('clearCache empties every lyrics entry and reports how many', async () => {
+      await readAll();
+
+      const result = await svc.clearCache();
+
+      expect(result).toEqual({ cleared: 3 });
+      expect(store.size).toBe(0);
+      expect((await svc.getCacheStats()).keys).toBe(0);
+    });
+
+    it('does not re-cache data loaded before a concurrent write', async () => {
+      // Hold the DB read open, invalidate, then let the stale read finish.
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      const staleRow = { ...row };
+      (svc as any).lyricsRepository.findOne = jest.fn(async () => {
+        await gate;
+        return staleRow;
       });
+
+      const pending = svc.findOne(1);
+      await svc.clearCache();
+      release();
+      await pending;
+
+      expect(store.has('lyrics:1')).toBe(false);
+    });
+
+    it('getCacheStats reports real key counts by type', async () => {
+      await readAll();
+      await svc.searchLyrics('test');
+
+      expect(await svc.getCacheStats()).toEqual({
+        keys: 4,
+        keysByType: { lyrics: 1, random: 1, category: 1, search: 1 },
+        ttlMs: cacheConfig.lyricsTtlMs,
+      });
+    });
+
+    it('getCacheStats stops counting entries once their TTL has passed', async () => {
+      jest.useFakeTimers();
+      try {
+        await svc.getRandomLyrics(1, 'Pop');
+        expect((await svc.getCacheStats()).keys).toBe(1);
+
+        jest.advanceTimersByTime(cacheConfig.randomLyricsTtlMs + 1);
+
+        expect((await svc.getCacheStats()).keys).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('invalidateCache removes only the requested keys', async () => {
+      await readAll();
+      expect(store.size).toBe(3);
+
+      await svc.invalidateCache(['lyrics:1']);
+
+      expect(store.has('lyrics:1')).toBe(false);
+      expect(store.size).toBe(2);
+    });
+  });
+
+  describe('findByArtist', () => {
+    it('returns active lyrics for the given artist', async () => {
+      mockRepository.find.mockResolvedValue([mockLyrics]);
+
+      const result = await service.findByArtist('Test Artist');
+
+      expect(result).toEqual([mockLyrics]);
+      expect(mockRepository.find).toHaveBeenCalledWith({
+        where: { artist: 'Test Artist', isActive: true },
+        relations: ['createdBy'],
+      });
+    });
+  });
+
+  describe('findExistingKeys', () => {
+    it('returns the set of artist/title keys that already exist', async () => {
+      mockRepository.find.mockResolvedValue([
+        { artist: 'A', songTitle: 'One' },
+        { artist: 'B', songTitle: 'Two' },
+      ]);
+
+      const keys = await service.findExistingKeys([
+        { artist: 'A', songTitle: 'One' },
+        { artist: 'C', songTitle: 'Three' },
+      ]);
+
+      expect(keys).toEqual(new Set(['a|one', 'b|two']));
+    });
+
+    it('returns an empty set for an empty input', async () => {
+      const keys = await service.findExistingKeys([]);
+
+      expect(keys).toEqual(new Set());
+      expect(mockRepository.find).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('bulkUpsert', () => {
+    it('inserts new rows and updates existing ones inside one transaction', async () => {
+      const existing = { ...mockLyrics, id: 1, artist: 'A', songTitle: 'One' };
+      const manager = {
+        findOne: jest.fn(async ({ where }: any) =>
+          where.artist === 'A' && where.songTitle === 'One' ? { ...existing } : null,
+        ),
+        create: jest.fn((_entity: any, data: any) => ({ ...data })),
+        save: jest.fn(async (entity: any, data: any) => data),
+      };
+      mockDataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      const result = await service.bulkUpsert(
+        [
+          { artist: 'A', songTitle: 'One', content: 'updated' } as any,
+          { artist: 'B', songTitle: 'Two', content: 'new' } as any,
+        ],
+        mockUser,
+      );
+
+      expect(mockDataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(manager.save).toHaveBeenCalledTimes(2);
+      expect(result).toEqual({ inserted: 1, updated: 1 });
+    });
+
+    it('rolls back (rejects) when the transaction fails', async () => {
+      mockDataSource.transaction.mockRejectedValue(new Error('boom'));
+
+      await expect(
+        service.bulkUpsert([{ artist: 'A', songTitle: 'One' } as any], mockUser),
+      ).rejects.toThrow('boom');
     });
   });
 });

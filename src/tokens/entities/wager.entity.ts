@@ -34,6 +34,18 @@ export enum WagerStatus {
   FAILED = 'failed',
 }
 
+/**
+ * The kind of settlement a wager is being settled with.
+ *
+ * Recorded when entering {@link WagerStatus.SETTLING}, before the network call,
+ * so that reconciliation can tell an interrupted payout apart from an
+ * interrupted refund even though `winnerId` is not yet set.
+ */
+export enum SettlementKind {
+  PAYOUT = 'payout',
+  REFUND = 'refund',
+}
+
 @Entity('wagers')
 export class Wager {
   @PrimaryGeneratedColumn('uuid')
@@ -43,14 +55,14 @@ export class Wager {
   @Column({ type: 'uuid' })
   sessionId: string;
 
-  @ManyToOne(() => User, { eager: true })
+  @ManyToOne(() => User)
   @JoinColumn({ name: 'playerAId' })
   playerA: User;
 
   @Column({ type: 'uuid' })
   playerAId: string;
 
-  @ManyToOne(() => User, { eager: true })
+  @ManyToOne(() => User)
   @JoinColumn({ name: 'playerBId' })
   playerB: User;
 
@@ -71,9 +83,23 @@ export class Wager {
   @Column({ type: 'bigint' })
   totalPotStroops: string;
 
+  /**
+   * Alias of {@link stakeStroops} for callers written against the older
+   * `stake` field name. Not a separate column: it maps to `stakeStroops` so
+   * the entity stays the single source of truth for the pot amount.
+   */
+  get stake(): string {
+    return this.stakeStroops;
+  }
+
+  set stake(value: string) {
+    this.stakeStroops = value;
+  }
+
   @Column({
     type: 'enum',
     enum: WagerStatus,
+    enumName: 'wager_status_enum',
     default: WagerStatus.PENDING,
   })
   status: WagerStatus;
@@ -84,6 +110,29 @@ export class Wager {
 
   @Column({ type: 'uuid', nullable: true })
   winnerId: string;
+
+  /**
+   * The settlement intent recorded when the wager entered
+   * {@link WagerStatus.SETTLING}.
+   *
+   * `winnerId` is only set once a payout is confirmed, so reconciliation needs
+   * this to know whether an interrupted settlement was a payout or a refund.
+   */
+  @Column({
+    type: 'enum',
+    enum: SettlementKind,
+    enumName: 'settlement_kind_enum',
+    nullable: true,
+  })
+  settlementKind?: SettlementKind | null;
+
+  /**
+   * The winner the settlement intended to pay, recorded before the network
+   * call. Used by reconciliation to restore `winnerId` when a payout is
+   * confirmed on-chain.
+   */
+  @Column({ type: 'uuid', nullable: true })
+  intendedWinnerId?: string | null;
 
   /**
    * Which backend settled this wager — `stellar` or `mock`.
@@ -107,6 +156,33 @@ export class Wager {
   playerBStakeTxHash?: string | null;
 
   /**
+   * Hash of a stake transaction player A submitted that did not (yet)
+   * confirm. Kept only for reconciliation — it does not count as a stake.
+   */
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  playerAPendingStakeHash?: string | null;
+
+  /** Hash of player B's submitted but unconfirmed stake transaction. */
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  playerBPendingStakeHash?: string | null;
+
+  /**
+   * Hash of the most recently built (but not necessarily signed) stake
+   * transaction offered to player A.
+   *
+   * A player's original stake transaction expires — its timeout runs out, or
+   * the account's sequence number moves — long before the wager does.
+   * `POST /game-sessions/:id/stake/transaction` rebuilds it and records the
+   * new hash here so a stale signature can be told apart from a current one.
+   */
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  playerALatestStakeHash?: string | null;
+
+  /** Hash of the most recently built stake transaction offered to player B. */
+  @Column({ type: 'varchar', length: 128, nullable: true })
+  playerBLatestStakeHash?: string | null;
+
+  /**
    * Hash of the payout or refund transaction.
    *
    * Written *before* the outcome is known, so that a crash between submission
@@ -124,13 +200,24 @@ export class Wager {
   @Column({ type: 'text', nullable: true })
   resultMessage: string;
 
-  @CreateDateColumn()
+  /**
+   * When a wager still `AWAITING_STAKES` past this point is refunded
+   * automatically.
+   *
+   * Set once, when the pot opens, so a player who never signs cannot leave
+   * the other player's stake locked indefinitely: {@link WagerRefundJob}
+   * sweeps past-deadline wagers and refunds whatever staked.
+   */
+  @Column({ type: 'timestamptz', nullable: true })
+  stakeDeadline?: Date | null;
+
+  @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 
-  @UpdateDateColumn()
+  @UpdateDateColumn({ type: 'timestamptz' })
   updatedAt: Date;
 
   /** When the wager reached a final state (won, refunded or failed). */
-  @Column({ type: 'timestamp', nullable: true })
+  @Column({ type: 'timestamptz', nullable: true })
   resolvedAt: Date;
 }

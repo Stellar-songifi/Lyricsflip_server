@@ -29,6 +29,7 @@ import type {
   SettlementMode,
 } from '../../stellar/stellar.config';
 import { Stroops, fromStroops, isAtLeast } from '../../stellar/amount.util';
+import { checkTrustline } from '../../stellar/trustline.util';
 
 /**
  * Settlement backed by the LyricsFlip escrow contract on Stellar.
@@ -64,6 +65,9 @@ export class StellarTokenService implements ITokenService {
         this.requireAddress(context.playerAId),
         this.requireAddress(context.playerBId),
       ]);
+
+      await this.assertCanReceiveToken(playerAAddress, context.playerAId);
+      await this.assertCanReceiveToken(playerBAddress, context.playerBId);
 
       const result = await this.escrow.openPot(
         this.keyStore.getResolverKeypair(),
@@ -127,17 +131,30 @@ export class StellarTokenService implements ITokenService {
   }
 
   async confirmStake(
+    userId: string,
     signedXdr: string,
     context: EscrowContext,
+    expectedHash?: string | null,
   ): Promise<TokenTransactionResult> {
     try {
-      const result = await this.escrow.submitSignedStake(signedXdr);
+      const address = await this.requireAddress(userId);
+      const result = await this.escrow.submitSignedStake(
+        signedXdr,
+        context.sessionId,
+        address,
+        expectedHash,
+      );
 
       return this.toTransactionResult(
         result,
         `Stake of ${fromStroops(context.stake)} LYRIC confirmed`,
       );
     } catch (error) {
+      // A rejected envelope is the client's mistake, not a settlement failure.
+      if (error instanceof BadRequestException) {
+        throw error;
+      }
+
       return this.toFailure(error, 'confirm the stake');
     }
   }
@@ -147,7 +164,7 @@ export class StellarTokenService implements ITokenService {
     context: EscrowContext,
   ): Promise<TokenTransactionResult> {
     try {
-      const winnerAddress = await this.requireAddress(winnerId);
+      const winnerAddress = await this.addressForPlayer(winnerId, context);
 
       const result = await this.escrow.resolve(
         this.keyStore.getResolverKeypair(),
@@ -252,94 +269,140 @@ export class StellarTokenService implements ITokenService {
       status: SettlementStatus.SUBMITTED,
       txHash,
       message:
-        submission.error ??
-        'Transaction is still unconfirmed; the pot has not moved on-chain.',
+        'The transaction has not been confirmed yet; it may still be in ' +
+        'flight. Reconcile again before retrying.',
     };
   }
 
   /**
-   * Resolves a user to the Stellar address they proved ownership of.
+   * Rejects a wager before anything is written on-chain when a player's
+   * account cannot receive the token.
    *
-   * An unverified address is refused rather than used: paying a pot to an
-   * address nobody has signed for is unrecoverable.
+   * A SAC-wrapped classic asset only reaches an account that holds a
+   * trustline for the underlying asset; a native Soroban token needs none.
+   * The check is skipped for native tokens so we do not pay for a Horizon
+   * round-trip that can never fail.
+   */
+  private async assertCanReceiveToken(
+    address: string,
+    userId: string,
+  ): Promise<void> {
+    if (!this.config.tokenIsSacWrapped) {
+      return;
+    }
+
+    const result = await checkTrustline(
+      address,
+      this.config.tokenContractId,
+      this.config.horizonUrl,
+    );
+
+    if (!result.hasTrustline) {
+      throw new BadRequestException(
+        `Player ${userId} cannot receive LYRIC: account ${address} has no ` +
+          'trustline for the token. Add the trustline in your wallet before ' +
+          'opening a wager.',
+      );
+    }
+  }
+
+  /**
+   * Resolves a user's Stellar address, rejecting users who have not linked a
+   * wallet.
    */
   private async requireAddress(userId: string): Promise<string> {
     const user = await this.userRepository.findOne({ where: { id: userId } });
 
     if (!user) {
-      throw new NotFoundException(`User with ID ${userId} not found`);
+      throw new NotFoundException(`User ${userId} not found`);
     }
 
-    if (!user.stellarAddress) {
+    if (!user.stellarPublicKey) {
       throw new BadRequestException(
-        `${user.username} has not linked a Stellar wallet yet. ` +
-          'Link one via POST /auth/stellar/challenge before joining a wagered match.',
+        `User ${userId} has not linked a Stellar wallet`,
       );
     }
 
-    if (!user.stellarAddressVerifiedAt) {
-      throw new BadRequestException(
-        `${user.username}'s Stellar wallet is not verified. ` +
-          'Complete the SEP-10 challenge to prove ownership.',
-      );
-    }
-
-    return user.stellarAddress;
+    return user.stellarPublicKey;
   }
 
   /**
-   * Reads a balance without letting a failed read fail the whole settlement:
-   * the balance is informational, the transaction result is not.
+   * Resolves the address a payout should be sent to, preferring the address
+   * recorded on the escrow context when it belongs to the winner.
+   */
+  private async addressForPlayer(
+    userId: string,
+    context: EscrowContext,
+  ): Promise<string> {
+    if (context.playerAId === userId && context.playerAAddress) {
+      return context.playerAAddress;
+    }
+
+    if (context.playerBId === userId && context.playerBAddress) {
+      return context.playerBAddress;
+    }
+
+    return this.requireAddress(userId);
+  }
+
+  /**
+   * Reads a balance without letting an RPC hiccup turn a successful
+   * settlement into a reported failure.
    */
   private async safeBalance(address: string): Promise<Stroops | undefined> {
     try {
       return await this.escrow.getTokenBalance(address);
     } catch (error) {
-      this.logger.debug(
-        `Balance read for ${address} failed: ${(error as Error).message}`,
+      this.logger.warn(
+        `Could not read balance for ${address}: ${(error as Error).message}`,
       );
       return undefined;
     }
   }
 
+  /**
+   * Maps a submission result onto the service's result contract, keeping the
+   * distinction between "confirmed" and "submitted but unconfirmed".
+   */
   private toTransactionResult(
     result: SubmitResult,
-    successMessage: string,
-    newBalance?: Stroops,
+    message: string,
+    balance?: Stroops,
   ): TokenTransactionResult {
     if (result.confirmed) {
       return {
         success: true,
         status: SettlementStatus.CONFIRMED,
         txHash: result.hash,
-        ledger: result.ledger,
-        newBalance,
-        message: successMessage,
+        balance,
+        message,
       };
     }
 
-    // An unconfirmed submission is not a failure: the transaction may still be
-    // included. Reporting it as SUBMITTED keeps the wager in a state the
-    // reconciler will revisit, instead of one a retry could double-settle.
     return {
       success: false,
       status: SettlementStatus.SUBMITTED,
       txHash: result.hash,
-      message: result.error ?? 'Awaiting network confirmation',
+      balance,
+      message: `${message} — submitted but not yet confirmed on-chain.`,
     };
   }
 
-  private toFailure(error: unknown, action: string): TokenTransactionResult {
-    const message = (error as Error).message;
-    this.logger.error(
-      `Failed to ${action}: ${message}`,
-      (error as Error).stack,
-    );
+  /**
+   * Turns an unexpected error into a reported settlement failure rather than
+   * letting it escape as an unhandled exception.
+   */
+  private toFailure(
+    error: unknown,
+    action: string,
+  ): TokenTransactionResult {
+    const message = error instanceof Error ? error.message : String(error);
+    this.logger.error(`Failed to ${action}: ${message}`);
 
     return {
       success: false,
       status: SettlementStatus.FAILED,
-      message: `Failed to ${action}: ${message}`,
+      message: `Could not ${action}: ${message}`,
     };
   }
 }

@@ -1,12 +1,29 @@
 import { Module } from '@nestjs/common';
+import { ConditionalModule } from '@nestjs/config';
 import { EventEmitterModule } from '@nestjs/event-emitter';
-import { NotificationsController } from './notifications.controller';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { Notification } from './notification.entity';
+import { NotificationsController, NotificationsDevController } from './notifications.controller';
 import { NotificationsService } from './notifications.service';
+import { RealtimeModule } from '../realtime/realtime.module';
 
 @Module({
-  imports: [EventEmitterModule.forRoot()],
+  imports: [
+    EventEmitterModule.forRoot(),
+    TypeOrmModule.forFeature([Notification]),
+    RealtimeModule,
+    ConditionalModule.registerWhen(
+      NotificationsDevModule,
+      (env) => env.NODE_ENV !== 'production',
+    ),
+  ],
   controllers: [NotificationsController],
   providers: [NotificationsService],
   exports: [NotificationsService],
 })
-export class NotificationsModule {} 
+export class NotificationsModule {}
+
+@Module({
+  controllers: [NotificationsDevController],
+})
+class NotificationsDevModule {}

@@ -1,4 +1,4 @@
-import { Controller, Get, Inject } from '@nestjs/common';
+import { Controller, Get, Inject, VERSION_NEUTRAL } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Public } from '../auth/decorators/public.decorator';
 import { STELLAR_CONFIG, TOKEN_DECIMALS } from './stellar.constants';
@@ -44,7 +44,9 @@ export class StellarController {
   @Public()
   @Get('health')
   @ApiOperation({
-    summary: 'Whether the configured Soroban RPC endpoint is reachable',
+    summary:
+      'Deprecated: use GET /health/ready, which also checks the Soroban RPC',
+    deprecated: true,
   })
   @ApiResponse({ status: 200, description: 'RPC health.' })
   async getHealth() {
@@ -56,7 +58,12 @@ export class StellarController {
       };
     }
 
-    const healthy = await this.rpc.isHealthy();
+    let healthy: boolean;
+    try {
+      healthy = await this.rpc.isHealthy();
+    } catch {
+      healthy = false;
+    }
 
     return {
       settlementMode: this.config.settlementMode,

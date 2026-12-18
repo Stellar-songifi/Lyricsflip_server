@@ -1,19 +1,28 @@
+import { runtimeEnv } from '../../config/runtime-env';
 import {
   BadRequestException,
   ConflictException,
   Inject,
   Injectable,
   Logger,
+  Optional,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import { JwtService } from '@nestjs/jwt';
-import { Keypair, WebAuth } from '@stellar/stellar-sdk';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import type { Cache } from 'cache-manager';
+import { Keypair, StrKey, WebAuth } from '@stellar/stellar-sdk';
 import { User } from '../../users/entities/user.entity';
-import { JwtPayload } from '../interfaces/jwt-payload.interface';
+import { Wager, WagerStatus } from '../../tokens/entities/wager.entity';
 import { Role } from '../roles/role.enum';
+import {
+  AuthResult,
+  AuthTokenService,
+  TokenIssueContext,
+} from './auth-token.service';
 import {
   STELLAR_CONFIG,
   CHALLENGE_TIMEOUT_SECONDS,
@@ -42,19 +51,40 @@ export interface StellarChallenge {
 export class StellarAuthService {
   private readonly logger = new Logger(StellarAuthService.name);
   private readonly serverKeypair: Keypair;
+  /** Fallback used only when no shared cache is injected. */
+  private readonly usedNonces = new Map<string, number>();
+
+  /** Wager statuses in which the pot is open and a payout address matters. */
+  private static readonly ACTIVE_WAGER_STATUSES = [
+    WagerStatus.PENDING,
+    WagerStatus.AWAITING_STAKES,
+    WagerStatus.STAKED,
+    WagerStatus.SETTLING,
+  ];
 
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
+    @InjectRepository(Wager)
+    private readonly wagerRepository: Repository<Wager>,
     private readonly jwtService: JwtService,
+    private readonly authTokenService: AuthTokenService,
     private readonly configService: ConfigService,
     @Inject(STELLAR_CONFIG) private readonly stellarConfig: StellarConfig,
+    @Optional() @Inject(CACHE_MANAGER) private readonly cache?: Cache,
   ) {
     // The SEP-10 signing key identifies this server to wallets. It is separate
     // from the resolver key so that rotating one does not invalidate the other.
     const secret =
       this.configService.get<string>('STELLAR_WEB_AUTH_SECRET') ??
       this.configService.get<string>('STELLAR_RESOLVER_SECRET');
+
+    if (!secret && runtimeEnv().NODE_ENV === 'production') {
+      throw new Error(
+        'STELLAR_WEB_AUTH_SECRET (or STELLAR_RESOLVER_SECRET) must be set when NODE_ENV=production; ' +
+          'an ephemeral key would differ on every instance.',
+      );
+    }
 
     if (!secret) {
       // Generating an ephemeral key keeps development working without secrets,
@@ -65,6 +95,11 @@ export class StellarAuthService {
           'Challenges will not survive a restart. Set one before deploying.',
       );
     } else {
+      if (!StrKey.isValidEd25519SecretSeed(secret)) {
+        throw new Error(
+          'STELLAR_WEB_AUTH_SECRET is not a valid Stellar secret seed (expected an S... key).',
+        );
+      }
       this.serverKeypair = Keypair.fromSecret(secret);
     }
   }
@@ -130,6 +165,160 @@ export class StellarAuthService {
   }
 
   /**
+   * Marks a signed challenge as used, rejecting any replay. The nonce comes
+   * from the challenge's manage_data value and is remembered for the challenge
+   * lifetime, after which the time bounds reject it anyway.
+   */
+  private async consumeChallenge(signedTransaction: string): Promise<void> {
+    const { tx, clientAccountID } = WebAuth.readChallengeTx(
+      signedTransaction,
+      this.serverAccountId,
+      this.stellarConfig.networkPassphrase,
+      this.stellarConfig.webAuthDomain,
+      this.stellarConfig.webAuthDomain,
+    );
+    const op = tx.operations[0] as { value?: Buffer | string };
+    const nonce = op?.value ? op.value.toString() : tx.hash().toString('hex');
+    const key = `sep10:nonce:${clientAccountID}:${nonce}`;
+    const ttlMs = (CHALLENGE_TIMEOUT_SECONDS + 60) * 1000;
+
+    let seen: boolean;
+    if (this.cache) {
+      seen = (await this.cache.get(key)) != null;
+      if (!seen) await this.cache.set(key, 1, ttlMs);
+    } else {
+      const now = Date.now();
+      for (const [k, exp] of this.usedNonces) {
+        if (exp < now) this.usedNonces.delete(k);
+      }
+      seen = this.usedNonces.has(key);
+      if (!seen) this.usedNonces.set(key, now + ttlMs);
+    }
+
+    if (seen) {
+      throw new UnauthorizedException(
+        'Stellar challenge has already been used',
+      );
+    }
+  }
+
+  /**
+   * Creates a wallet-only account from a signed SEP-10 challenge.
+   *
+   * The account has a verified `stellarAddress` and no password, so a player
+   * can sign up, play and wager with a wallet alone. An email and password can
+   * be added later via {@link addCredentials}.
+   */
+  async signupWithWallet(
+    signedTransaction: string,
+    username: string,
+  ): Promise<AuthResult> {
+    const trimmed = username?.trim();
+    if (!trimmed) {
+      throw new BadRequestException('A username is required');
+    }
+
+    const address = this.verifyChallenge(signedTransaction);
+    await this.consumeChallenge(signedTransaction);
+
+    const existingWallet = await this.userRepository.findOne({
+      where: { stellarAddress: address },
+    });
+    if (existingWallet) {
+      throw new ConflictException(
+        'That Stellar address is already linked to an account',
+      );
+    }
+
+    const existingUsername = await this.userRepository.findOne({
+      where: { username: trimmed },
+    });
+    if (existingUsername) {
+      throw new ConflictException('That username is already taken');
+    }
+
+    const user = this.userRepository.create({
+      username: trimmed,
+      stellarAddress: address,
+      stellarAddressVerifiedAt: new Date(),
+      passwordHash: null,
+      roles: [Role.PLAYER],
+    });
+
+    const saved = await this.userRepository.save(user);
+    this.logger.log(`Wallet-only account created for ${address}`);
+
+    return this.authTokenService.issueTokens(saved, {
+      method: 'stellar',
+    } as TokenIssueContext);
+  }
+
+  /**
+   * Lets a wallet-only account add an email and password later.
+   *
+   * Requires a fresh SEP-10 signature so that possession of the wallet — not
+   * merely a session token — authorises the change.
+   */
+  async addCredentials(
+    userId: string,
+    signedTransaction: string,
+    email: string,
+    passwordHash: string,
+  ): Promise<User> {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user) {
+      throw new UnauthorizedException('Account not found');
+    }
+    if (user.passwordHash) {
+      throw new ConflictException('This account already has a password');
+    }
+
+    const address = this.verifyChallenge(signedTransaction);
+    await this.consumeChallenge(signedTransaction);
+
+    if (address !== user.stellarAddress) {
+      throw new UnauthorizedException(
+        'The signed wallet does not match this account',
+      );
+    }
+
+    const existingEmail = await this.userRepository.findOne({
+      where: { email },
+    });
+    if (existingEmail && existingEmail.id !== userId) {
+      throw new ConflictException('That email is already registered');
+    }
+
+    user.email = email;
+    user.passwordHash = passwordHash;
+    return this.userRepository.save(user);
+  }
+
+  /**
+   * Verifies a fresh SEP-10 signature for a password-dependent flow (account
+   * deletion, R3-40) so wallet-only accounts can authorise it without a
+   * password.
+   */
+  async verifyWalletSignature(
+    userId: string,
+    signedTransaction: string,
+  ): Promise<void> {
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+    if (!user || !user.stellarAddress) {
+      throw new UnauthorizedException('No Stellar wallet linked to this account');
+    }
+
+    const address = this.verifyChallenge(signedTransaction);
+    await this.consumeChallenge(signedTransaction);
+
+    if (address !== user.stellarAddress) {
+      throw new UnauthorizedException(
+        'The signed wallet does not match this account',
+      );
+    }
+  }
+
+  /**
    * Links a verified wallet to an existing account.
    *
    * An address can back only one account: allowing two would make a payout
@@ -139,7 +328,13 @@ export class StellarAuthService {
     userId: string,
     signedTransaction: string,
   ): Promise<{ stellarAddress: string; verifiedAt: Date }> {
+    await this.assertNoActiveWager(
+      userId,
+      'Cannot relink a Stellar wallet while you have an active wager',
+    );
+
     const address = this.verifyChallenge(signedTransaction);
+    await this.consumeChallenge(signedTransaction);
 
     const existing = await this.userRepository.findOne({
       where: { stellarAddress: address },
@@ -152,16 +347,13 @@ export class StellarAuthService {
     }
 
     const user = await this.userRepository.findOne({ where: { id: userId } });
-
     if (!user) {
-      throw new BadRequestException(`User with ID ${userId} not found`);
+      throw new UnauthorizedException('Account not found');
     }
 
     user.stellarAddress = address;
     user.stellarAddressVerifiedAt = new Date();
     await this.userRepository.save(user);
-
-    this.logger.log(`Linked ${address} to user ${userId}`);
 
     return {
       stellarAddress: address,
@@ -170,53 +362,22 @@ export class StellarAuthService {
   }
 
   /**
-   * Authenticates with a wallet alone and issues the same JWT the password
-   * flow does, so every downstream guard behaves identically.
+   * Rejects a wallet change while the user has an active wager, since the
+   * payout address would otherwise change mid-pot.
    */
-  async loginWithWallet(
-    signedTransaction: string,
-  ): Promise<{ accessToken: string; user: Partial<User> }> {
-    const address = this.verifyChallenge(signedTransaction);
-
-    const user = await this.userRepository.findOne({
-      where: { stellarAddress: address },
+  private async assertNoActiveWager(
+    userId: string,
+    message: string,
+  ): Promise<void> {
+    const active = await this.wagerRepository.count({
+      where: {
+        status: In(StellarAuthService.ACTIVE_WAGER_STATUSES),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        ...({ creatorId: userId } as any),
+      },
     });
-
-    if (!user) {
-      throw new UnauthorizedException(
-        `No LyricsFlip account is linked to ${address}. ` +
-          'Sign in with your password once and link the wallet first.',
-      );
+    if (active > 0) {
+      throw new ConflictException(message);
     }
-
-    if (!user.isActive) {
-      throw new UnauthorizedException('User is inactive');
-    }
-
-    user.lastLoginAt = new Date();
-    user.stellarAddressVerifiedAt = new Date();
-    await this.userRepository.save(user);
-
-    const payload: JwtPayload = {
-      sub: user.id,
-      email: user.email,
-      username: user.username,
-      role: user.role,
-    };
-
-    const { passwordHash: _passwordHash, ...userWithoutPassword } = user;
-
-    return {
-      accessToken: this.jwtService.sign(payload),
-      user: userWithoutPassword,
-    };
-  }
-
-  /** Removes the wallet link, e.g. when a player rotates keys. */
-  async unlinkWallet(userId: string): Promise<void> {
-    await this.userRepository.update(
-      { id: userId },
-      { stellarAddress: null, stellarAddressVerifiedAt: null },
-    );
   }
 }

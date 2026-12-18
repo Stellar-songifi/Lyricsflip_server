@@ -1,12 +1,23 @@
+import { EscrowContractService } from '../../stellar/services/escrow-contract.service';
+import { PaginationQueryDto } from '../../common/dto/pagination-query.dto';
+import {
+  DEFAULT_PAGE_SIZE,
+  toPaginated,
+} from '../../common/dto/paginated-response.dto';
+import { WagerViewDto } from '../dto/wager-view.dto';
+import { ErrorCode } from '../../common/exceptions/domain.exception';
 import {
   Injectable,
   Logger,
   NotFoundException,
   BadRequestException,
   Inject,
+  Optional,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { ConfigService } from '@nestjs/config';
+import { IsNull, Not, Repository } from 'typeorm';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Wager, WagerStatus } from '../entities/wager.entity';
 import { User } from '../../users/entities/user.entity';
 import {
@@ -23,6 +34,12 @@ import {
   multiplyStroops,
 } from '../../stellar/amount.util';
 import type { UnsignedTransaction } from '../../stellar/services/stellar-rpc.service';
+import { sanitizeForDisplay } from '../../common/utils/sanitize.util';
+import { InFlightSettlementTracker } from './in-flight-settlement.tracker';
+import {
+  RealtimeEvent,
+  WagerStakedPayload,
+} from '../../realtime/realtime.events';
 
 export interface CreateWagerDto {
   sessionId: string;
@@ -34,6 +51,7 @@ export interface CreateWagerDto {
 
 export interface WagerResult {
   success: boolean;
+  code?: ErrorCode;
   wager?: Wager;
   message?: string;
   /**
@@ -45,21 +63,44 @@ export interface WagerResult {
     transaction: UnsignedTransaction;
   }>;
 }
+/**
+ * Persists a wager row. Kept as a module-level helper so persistence logic is
+ * not entangled with the in-flight settlement methods.
+ */
+function saveWager(
+  repository: Repository<Wager>,
+  wager: Wager,
+): Promise<Wager> {
+  return repository.save(wager);
+}
 
 /**
- * Coordinates a wager across the database and the Stellar network.
- *
- * The ordering rule this service exists to enforce: **no network call happens
- * inside a database transaction.** A Postgres rollback cannot un-submit a
- * Stellar transaction, so wrapping the two together produces a database that
- * disagrees with the ledger — the wager looks refunded while the tokens sit in
- * escrow, or looks unpaid while the winner has already been paid.
- *
- * Instead each step commits its own intent first, performs the network call
- * outside any transaction, then commits the observed outcome. A crash between
- * those points leaves a row in `SETTLING` carrying a transaction hash, which
- * {@link reconcileWager} can resolve against the chain.
+ * Marks a wager as `SETTLING` with the chosen winner before any network call.
  */
+function markSettling(
+  repository: Repository<Wager>,
+  wager: Wager,
+  winnerId: string,
+): Promise<Wager> {
+  wager.status = WagerStatus.SETTLING;
+  wager.winnerId = winnerId;
+  wager.settledAt = new Date();
+  return saveWager(repository, wager);
+}
+
+/**
+ * Returns a wager to `STAKED` so settlement can be retried.
+ */
+function returnToStaked(
+  repository: Repository<Wager>,
+  wager: Wager,
+  message: string,
+): Promise<Wager> {
+  wager.status = WagerStatus.STAKED;
+  wager.resultMessage = message;
+  return saveWager(repository, wager);
+}
+
 @Injectable()
 export class WagerService {
   private readonly logger = new Logger(WagerService.name);
@@ -67,18 +108,33 @@ export class WagerService {
   constructor(
     @InjectRepository(Wager)
     private readonly wagerRepository: Repository<Wager>,
+    private readonly dataSource: DataSource,
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
     @Inject(TOKEN_SERVICE)
     private readonly tokenService: ITokenService,
+    private readonly configService: ConfigService,
+    private readonly settlementTracker: InFlightSettlementTracker,
+    @Optional() private readonly escrow?: EscrowContractService,
+    @Optional() private readonly eventEmitter?: EventEmitter2,
   ) {}
 
   /**
-   * Opens an escrow pot for a session and stakes both players into it.
+   * How long a wager may sit `AWAITING_STAKES` before {@link WagerRefundJob}
+   * refunds it. Configurable via `WAGER_STAKE_DEADLINE_MINUTES`, default 15.
+   */
+  private get stakeDeadlineMs(): number {
+    const minutes =
+      this.configService.get<number>('WAGER_STAKE_DEADLINE_MINUTES') ?? 15;
+    return minutes * 60_000;
+  }
+
+  /**
+   * Opens an escrow pot for a session and stakes player one into it.
    *
-   * In non-custodial mode this returns before the stakes have landed: the
-   * result carries one unsigned transaction per player, and the wager stays in
-   * `AWAITING_STAKES` until {@link confirmStake} has been called for both.
+   * Player two is only staked once they accept, through {@link acceptWager};
+   * until then the wager stays in `AWAITING_STAKES`. In non-custodial mode the
+   * result carries player one's unsigned transaction instead of a stake.
    */
   async createWager(createWagerDto: CreateWagerDto): Promise<WagerResult> {
     const { sessionId, playerAId, playerBId } = createWagerDto;
@@ -128,14 +184,16 @@ export class WagerService {
       if (!playerAFunded) {
         return {
           success: false,
-          message: `${playerA.username} has insufficient LYRIC for this wager (${fromStroops(stake)} required)`,
+          code: ErrorCode.INSUFFICIENT_BALANCE,
+          message: `${sanitizeForDisplay(playerA.username)} has insufficient LYRIC for this wager (${fromStroops(stake)} required)`,
         };
       }
 
       if (!playerBFunded) {
         return {
           success: false,
-          message: `${playerB.username} has insufficient LYRIC for this wager (${fromStroops(stake)} required)`,
+          code: ErrorCode.INSUFFICIENT_BALANCE,
+          message: `${sanitizeForDisplay(playerB.username)} has insufficient LYRIC for this wager (${fromStroops(stake)} required)`,
         };
       }
 
@@ -170,50 +228,40 @@ export class WagerService {
       wager.status = WagerStatus.AWAITING_STAKES;
       wager = await this.wagerRepository.save(wager);
 
-      // Step 3 — stake each player. Sequential rather than concurrent so that a
-      // failure on the second stake has an unambiguous first-stake outcome to
-      // roll back from.
+      // Step 3 — stake player one only. Player two has not agreed to anything
+      // yet, so their funds are not touched until they accept (acceptWager).
       const stakeA = await this.tokenService.stakeTokens(playerAId, context);
-      const stakeB = await this.tokenService.stakeTokens(playerBId, context);
 
-      wager.playerAStakeTxHash = stakeA.txHash ?? null;
-      wager.playerBStakeTxHash = stakeB.txHash ?? null;
-
-      const pendingSignatures = [
-        { userId: playerAId, result: stakeA },
-        { userId: playerBId, result: stakeB },
-      ]
-        .filter(
-          (entry) => entry.result.status === SettlementStatus.PENDING_SIGNATURE,
-        )
-        .map((entry) => ({
-          userId: entry.userId,
-          transaction: entry.result.unsignedTransaction as UnsignedTransaction,
-        }));
-
-      if (pendingSignatures.length > 0) {
+      if (stakeA.status === SettlementStatus.PENDING_SIGNATURE) {
+        // The stake has not landed yet: remember which transaction we handed
+        // out so confirmStake only accepts a signature over this one, and set
+        // the deadline so WagerRefundJob can sweep a player who never signs.
+        wager.playerALatestStakeHash =
+          stakeA.unsignedTransaction?.hash ?? null;
+        wager.stakeDeadline = new Date(Date.now() + this.stakeDeadlineMs);
         wager.resultMessage =
-          'Waiting for players to sign their stake transactions in their wallets.';
+          'Sign your stake transaction in your wallet. Player two stakes when they accept.';
         wager = await this.wagerRepository.save(wager);
 
         return {
           success: true,
           wager,
           message: wager.resultMessage,
-          pendingSignatures,
+          pendingSignatures: [
+            {
+              userId: playerAId,
+              transaction: stakeA.unsignedTransaction as UnsignedTransaction,
+            },
+          ],
         };
       }
 
-      const failed = [stakeA, stakeB].find((result) => !result.success);
-
-      if (failed) {
-        // One stake landed and the other did not. Refunding returns whatever is
-        // actually in the pot, so this is safe whether zero or one stake made it.
+      if (!stakeA.success) {
         const refund = await this.tokenService.refundEscrow(context);
 
         await this.markFailed(
           wager,
-          `Staking failed (${failed.message}). ` +
+          `Staking failed (${stakeA.message}). ` +
             (refund.success
               ? 'Any stake that landed has been refunded.'
               : `Refund also failed: ${refund.message}. Needs operator attention.`),
@@ -222,13 +270,9 @@ export class WagerService {
         return { success: false, wager, message: wager.resultMessage };
       }
 
-      wager.status = WagerStatus.STAKED;
-      wager.resultMessage = `Wager on! Each player staked ${fromStroops(stake)} LYRIC. Pot: ${fromStroops(wager.totalPotStroops)} LYRIC`;
+      wager.playerAStakeTxHash = stakeA.txHash ?? null;
+      wager.resultMessage = `You staked ${fromStroops(stake)} LYRIC. Waiting for your opponent to accept.`;
       wager = await this.wagerRepository.save(wager);
-
-      this.logger.debug(
-        `Wager ${wager.id} funded; pot is ${fromStroops(wager.totalPotStroops)} LYRIC`,
-      );
 
       return { success: true, wager, message: wager.resultMessage };
     } catch (error) {
@@ -240,18 +284,20 @@ export class WagerService {
     }
   }
 
-  /**
-   * Submits a stake transaction a player signed in their wallet.
-   *
-   * Once both players' stakes are confirmed the wager moves to `STAKED` and the
-   * match can be played.
-   */
+  async findById(id: string): Promise<Wager> {
+    const wager = await this.wagerRepository.findOne({ where: { id } });
+    if (!wager) {
+      throw new NotFoundException(`Wager ${id} not found`);
+    }
+    return wager;
+  }
+
   async confirmStake(
     sessionId: string,
     userId: string,
     signedXdr: string,
   ): Promise<WagerResult> {
-    const wager = await this.requireWager(sessionId);
+    let wager = await this.requireWager(sessionId);
 
     if (wager.status !== WagerStatus.AWAITING_STAKES) {
       return {
@@ -265,141 +311,273 @@ export class WagerService {
       throw new BadRequestException('You are not a player in this wager');
     }
 
+    const isPlayerA = userId === wager.playerAId;
+    const expectedHash = isPlayerA
+      ? wager.playerALatestStakeHash
+      : wager.playerBLatestStakeHash;
+
+    // The backend checks the envelope against the latest hash offered to
+    // this player before submitting anything, so a superseded transaction is
+    // rejected (400) without ever reaching the network.
     const result = await this.tokenService.confirmStake(
+      userId,
       signedXdr,
       this.contextFor(wager),
+      expectedHash,
     );
 
-    if (userId === wager.playerAId) {
-      wager.playerAStakeTxHash = result.txHash ?? wager.playerAStakeTxHash;
+    // Only a confirmed stake counts. A failed or still-pending transaction
+    // still has a hash; keep it aside for reconciliation instead.
+    if (result.status !== SettlementStatus.CONFIRMED) {
+      if (result.txHash) {
+        if (isPlayerA) wager.playerAPendingStakeHash = result.txHash;
+        else wager.playerBPendingStakeHash = result.txHash;
+        wager = await this.wagerRepository.save(wager);
+      }
+
+      return {
+        success: false,
+        wager,
+        message: result.message || 'The stake transaction did not confirm',
+      };
+    }
+
+    if (isPlayerA) {
+      wager.playerAStakeTxHash = result.txHash ?? null;
+      wager.playerAPendingStakeHash = null;
     } else {
-      wager.playerBStakeTxHash = result.txHash ?? wager.playerBStakeTxHash;
+      wager.playerBStakeTxHash = result.txHash ?? null;
+      wager.playerBPendingStakeHash = null;
     }
 
-    if (!result.success) {
-      const saved = await this.wagerRepository.save(wager);
-      return { success: false, wager: saved, message: result.message };
-    }
+    wager.resultMessage =
+      'Stake confirmed. Waiting for your opponent to sign theirs.';
+    wager = await this.wagerRepository.save(wager);
 
-    // A hash on both sides means both stakes have been submitted and confirmed;
-    // until then the wager stays open for the other player's signature.
-    const stakedPlayers = [wager.playerAStakeTxHash, wager.playerBStakeTxHash];
-    const bothConfirmed = stakedPlayers.every((hash) => Boolean(hash));
+    // Move to STAKED only once both stakes are recorded. The conditional
+    // update makes the transition happen exactly once even when both players
+    // confirm concurrently.
+    const resultMessage = `Wager on! Pot: ${fromStroops(wager.totalPotStroops)} LYRIC`;
+    const transition = await this.wagerRepository.update(
+      {
+        id: wager.id,
+        status: WagerStatus.AWAITING_STAKES,
+        playerAStakeTxHash: Not(IsNull()),
+        playerBStakeTxHash: Not(IsNull()),
+      },
+      { status: WagerStatus.STAKED, stakeDeadline: null, resultMessage },
+    );
 
-    if (bothConfirmed) {
+    if (transition.affected) {
       wager.status = WagerStatus.STAKED;
-      wager.resultMessage = `Wager on! Pot: ${fromStroops(wager.totalPotStroops)} LYRIC`;
+      wager.stakeDeadline = null;
+      wager.resultMessage = resultMessage;
+      this.eventEmitter?.emit(RealtimeEvent.WAGER_STAKED, {
+        wagerId: wager.id,
+        sessionId: wager.sessionId,
+        playerAId: wager.playerAId,
+        playerBId: wager.playerBId,
+        stakeStroops: wager.stakeStroops,
+        totalPotStroops: wager.totalPotStroops,
+      } satisfies WagerStakedPayload);
     }
 
-    const saved = await this.wagerRepository.save(wager);
-
-    return {
-      success: true,
-      wager: saved,
-      message: bothConfirmed
-        ? saved.resultMessage
-        : 'Stake confirmed. Waiting for your opponent to sign theirs.',
-    };
+    return { success: true, wager, message: wager.resultMessage };
   }
 
-  /** Releases the pot to the winner. */
+  /**
+   * Conditionally transitions a wager to `settled` using a single UPDATE so
+   * concurrent callers cannot double-settle. Emits `wager.settled` after commit.
+   */
   async resolveWagerWithWinner(
     sessionId: string,
     winnerId: string,
   ): Promise<WagerResult> {
-    this.logger.debug(
-      `Resolving wager for session ${sessionId}; winner ${winnerId}`,
-    );
+    const wager = await this.requireWager(sessionId);
 
-    try {
-      const wager = await this.requireWager(sessionId);
-
-      if (wager.status !== WagerStatus.STAKED) {
-        return {
-          success: false,
-          wager,
-          message: `Wager cannot be resolved from status: ${wager.status}`,
-        };
-      }
-
-      if (winnerId !== wager.playerAId && winnerId !== wager.playerBId) {
-        throw new BadRequestException(
-          'Winner must be one of the wagering players',
-        );
-      }
-
-      return await this.settle(
-        wager,
-        () =>
-          this.tokenService.releaseToWinner(winnerId, this.contextFor(wager)),
-        (settled, result) => {
-          settled.status = WagerStatus.WON;
-          settled.winnerId = winnerId;
-          settled.winner =
-            winnerId === settled.playerAId ? settled.playerA : settled.playerB;
-          settled.resultMessage =
-            result.message ??
-            `Pot of ${fromStroops(settled.totalPotStroops)} LYRIC released to the winner`;
-        },
-      );
-    } catch (error) {
-      this.logger.error(
-        `Error resolving wager for session ${sessionId}`,
-        (error as Error).stack,
-      );
+    if (
+      wager.status === WagerStatus.WON ||
+      wager.status === WagerStatus.REFUNDED
+    ) {
       return {
-        success: false,
-        message: `Failed to resolve wager: ${(error as Error).message}`,
+        success: true,
+        wager,
+        message: 'Wager already settled',
       };
     }
-  }
 
-  /** Refunds a drawn or abandoned match. */
-  async resolveWagerAsDraw(sessionId: string): Promise<WagerResult> {
-    this.logger.debug(`Refunding wager for session ${sessionId}`);
+    if (wager.status !== WagerStatus.STAKED) {
+      return {
+        success: false,
+        wager,
+        message: `Cannot settle a wager in status ${wager.status}`,
+      };
+    }
+
+    if (winnerId !== wager.playerAId && winnerId !== wager.playerBId) {
+      throw new BadRequestException('Winner is not a player in this wager');
+    }
+
+    if (this.settlementTracker.isInFlight(sessionId)) {
+      return {
+        success: false,
+        wager,
+        message: 'A settlement for this wager is already in progress',
+      };
+    }
+
+    this.settlementTracker.begin(sessionId);
 
     try {
-      const wager = await this.requireWager(sessionId);
+      // Step 1 — commit the intent before touching the network.
+      wager = await markSettling(this.wagerRepository, wager, winnerId);
 
-      if (
-        wager.status !== WagerStatus.STAKED &&
-        wager.status !== WagerStatus.AWAITING_STAKES
-      ) {
+      // Step 2 — pay out, outside any database transaction.
+      const payout = await this.tokenService.payout(
+        winnerId,
+        wager.totalPotStroops,
+        this.contextFor(wager),
+      );
+
+      wager.settlementTxHash = payout.txHash ?? null;
+
+      if (payout.status === SettlementStatus.PENDING_SIGNATURE) {
+        // The payout has not landed yet. Leave the wager in SETTLING so
+        // reconcileWager can confirm it once the signature is submitted.
+        wager.resultMessage =
+          'Payout transaction is awaiting a wallet signature.';
+        wager = await this.wagerRepository.save(wager);
+
         return {
-          success: false,
+          success: true,
           wager,
-          message: `Wager cannot be refunded from status: ${wager.status}`,
+          message: wager.resultMessage,
+          pendingSignatures: payout.unsignedTransaction
+            ? [
+                {
+                  userId: winnerId,
+                  transaction: payout.unsignedTransaction,
+                },
+              ]
+            : undefined,
         };
       }
 
-      return await this.settle(
-        wager,
-        () => this.tokenService.refundEscrow(this.contextFor(wager)),
-        (settled, result) => {
-          settled.status = WagerStatus.REFUNDED;
-          settled.resultMessage =
-            result.message ??
-            `Draw! Each player received their ${fromStroops(settled.stakeStroops)} LYRIC back.`;
-        },
-      );
-    } catch (error) {
-      this.logger.error(
-        `Error refunding wager for session ${sessionId}`,
-        (error as Error).stack,
-      );
-      return {
-        success: false,
-        message: `Failed to refund wager: ${(error as Error).message}`,
-      };
+      if (!payout.success) {
+        // The payout failed outright. Put the wager back so an operator can
+        // retry rather than leaving it stuck in SETTLING.
+        wager = await returnToStaked(
+          this.wagerRepository,
+          wager,
+          `Payout failed: ${payout.message}`,
+        );
+
+        return { success: false, wager, message: wager.resultMessage };
+      }
+
+      // Step 3 — commit the observed outcome.
+      wager.status = WagerStatus.WON;
+      wager.resultMessage = `Winner paid ${fromStroops(wager.totalPotStroops)} LYRIC`;
+      wager = await this.wagerRepository.save(wager);
+
+      return { success: true, wager, message: wager.resultMessage };
+    } finally {
+      this.settlementTracker.end(sessionId);
     }
   }
 
   /**
-   * Re-checks a wager left in `SETTLING` against the chain and finalises it.
+   * Refunds both stakes and records the match as a draw.
+   */
+  async resolveWagerAsDraw(sessionId: string): Promise<WagerResult> {
+    const wager = await this.requireWager(sessionId);
+
+    if (
+      wager.status === WagerStatus.REFUNDED ||
+      wager.status === WagerStatus.WON
+    ) {
+      return { success: true, wager, message: 'Wager already settled' };
+    }
+
+    if (wager.status !== WagerStatus.STAKED) {
+      return {
+        success: false,
+        wager,
+        message: `Cannot settle a wager in status ${wager.status}`,
+      };
+    }
+
+    if (this.settlementTracker.isInFlight(sessionId)) {
+      return {
+        success: false,
+        wager,
+        message: 'A settlement for this wager is already in progress',
+      };
+    }
+
+    this.settlementTracker.begin(sessionId);
+
+    try {
+      // Step 1 — commit the intent before touching the network.
+      wager.status = WagerStatus.SETTLING;
+      wager.winnerId = null;
+      wager.settledAt = new Date();
+      wager = await saveWager(this.wagerRepository, wager);
+
+      // Step 2 — refund both stakes, outside any database transaction.
+      const refund = await this.tokenService.refundEscrow(
+        this.contextFor(wager),
+      );
+
+      wager.settlementTxHash = refund.txHash ?? null;
+
+      if (refund.status === SettlementStatus.PENDING_SIGNATURE) {
+        wager.resultMessage =
+          'Refund transaction is awaiting a wallet signature.';
+        wager = await saveWager(this.wagerRepository, wager);
+
+        return {
+          success: true,
+          wager,
+          message: wager.resultMessage,
+          pendingSignatures: refund.unsignedTransaction
+            ? [
+                {
+                  userId: wager.playerAId,
+                  transaction: refund.unsignedTransaction,
+                },
+              ]
+            : undefined,
+        };
+      }
+
+      if (!refund.success) {
+        wager = await returnToStaked(
+          this.wagerRepository,
+          wager,
+          `Refund failed: ${refund.message}`,
+        );
+
+        return { success: false, wager, message: wager.resultMessage };
+      }
+
+      // Step 3 — commit the observed outcome.
+      wager.status = WagerStatus.REFUNDED;
+      wager.resultMessage = 'Draw — both stakes refunded';
+      wager = await saveWager(this.wagerRepository, wager);
+
+      return { success: true, wager, message: wager.resultMessage };
+    } finally {
+      this.settlementTracker.end(sessionId);
+    }
+  }
+
+  /**
+   * Resolves a wager left in `SETTLING` by a crash or an unconfirmed payout.
    *
-   * This is the counterpart to never assuming a submission succeeded: something
-   * has to come back later and find out. Call it from an operator endpoint or a
-   * scheduled sweep over wagers that have been settling for too long.
+   * Looks the recorded settlement transaction up on-chain: if it landed the
+   * wager is finalised, if it did not the wager is returned to `STAKED` so it
+   * can be settled again.
    */
   async reconcileWager(sessionId: string): Promise<WagerResult> {
     const wager = await this.requireWager(sessionId);
@@ -408,170 +586,156 @@ export class WagerService {
       return {
         success: true,
         wager,
-        message: `Nothing to reconcile; wager is ${wager.status}`,
+        message: `Nothing to reconcile (status: ${wager.status})`,
       };
     }
 
     if (!wager.settlementTxHash) {
-      await this.markFailed(
+      // No transaction was ever recorded, so nothing can have landed.
+      const saved = await returnToStaked(
+        this.wagerRepository,
         wager,
-        'Wager was left settling with no transaction hash; it never reached the network.',
-      );
-      return { success: false, wager, message: wager.resultMessage };
-    }
-
-    const result = await this.tokenService.reconcile(
-      wager.settlementTxHash,
-      this.contextFor(wager),
-    );
-
-    if (result.status !== SettlementStatus.CONFIRMED) {
-      return {
-        success: false,
-        wager,
-        message: result.message ?? 'Settlement still unconfirmed',
-      };
-    }
-
-    // The winner tells us which way this settlement went: a wager with a winner
-    // was a payout, one without was a refund.
-    wager.status = wager.winnerId ? WagerStatus.WON : WagerStatus.REFUNDED;
-    wager.resolvedAt = new Date();
-    wager.settlementLedger = result.ledger
-      ? String(result.ledger)
-      : wager.settlementLedger;
-    wager.resultMessage = result.message ?? 'Settlement confirmed on-chain';
-
-    const saved = await this.wagerRepository.save(wager);
-
-    return { success: true, wager: saved, message: saved.resultMessage };
-  }
-
-  /** Gets wager details for a session. */
-  async getWagerBySessionId(sessionId: string): Promise<Wager | null> {
-    try {
-      return await this.wagerRepository.findOne({
-        where: { sessionId },
-        relations: ['playerA', 'playerB', 'winner'],
-      });
-    } catch (error) {
-      this.logger.error(
-        `Error getting wager for session ${sessionId}`,
-        (error as Error).stack,
-      );
-      return null;
-    }
-  }
-
-  /** Gets all wagers for a user. */
-  async getUserWagers(userId: string, limit: number = 10): Promise<Wager[]> {
-    try {
-      return await this.wagerRepository
-        .createQueryBuilder('wager')
-        .leftJoinAndSelect('wager.playerA', 'playerA')
-        .leftJoinAndSelect('wager.playerB', 'playerB')
-        .leftJoinAndSelect('wager.winner', 'winner')
-        .where('wager.playerAId = :userId OR wager.playerBId = :userId', {
-          userId,
-        })
-        .orderBy('wager.createdAt', 'DESC')
-        .limit(limit)
-        .getMany();
-    } catch (error) {
-      this.logger.error(
-        `Error getting wagers for user ${userId}`,
-        (error as Error).stack,
-      );
-      return [];
-    }
-  }
-
-  /**
-   * Runs one settlement step with the ordering that makes an interrupted
-   * payout recoverable:
-   *
-   * 1. mark the wager `SETTLING` and commit, so a crash is visible;
-   * 2. call the network, outside any database transaction;
-   * 3. commit whatever actually happened.
-   *
-   * A result that is neither confirmed nor failed — submitted but unseen —
-   * leaves the wager in `SETTLING` with its hash recorded, for reconciliation.
-   */
-  private async settle(
-    wager: Wager,
-    perform: () => Promise<TokenTransactionResult>,
-    applySuccess: (wager: Wager, result: TokenTransactionResult) => void,
-  ): Promise<WagerResult> {
-    wager.status = WagerStatus.SETTLING;
-    await this.wagerRepository.save(wager);
-
-    const result = await perform();
-
-    wager.settlementTxHash = result.txHash ?? null;
-
-    if (result.status === SettlementStatus.CONFIRMED) {
-      applySuccess(wager, result);
-      wager.resolvedAt = new Date();
-      wager.settlementLedger = result.ledger ? String(result.ledger) : null;
-
-      const saved = await this.wagerRepository.save(wager);
-      return { success: true, wager: saved, message: saved.resultMessage };
-    }
-
-    if (result.status === SettlementStatus.SUBMITTED) {
-      wager.resultMessage =
-        result.message ??
-        'Settlement submitted; awaiting confirmation from the network.';
-      const saved = await this.wagerRepository.save(wager);
-
-      this.logger.warn(
-        `Wager ${wager.id} left settling with tx ${wager.settlementTxHash}; reconciliation required`,
+        'Settlement was never submitted; retry settlement.',
       );
 
       return { success: false, wager: saved, message: saved.resultMessage };
     }
 
-    await this.markFailed(wager, result.message ?? 'Settlement failed');
-    return { success: false, wager, message: wager.resultMessage };
+    const confirmed = await this.tokenService.isTransactionConfirmed(
+      wager.settlementTxHash,
+    );
+
+    if (!confirmed) {
+      const saved = await returnToStaked(
+        this.wagerRepository,
+        wager,
+        'Settlement transaction did not land; wager returned for retry.',
+      );
+
+      return { success: false, wager: saved, message: saved.resultMessage };
+    }
+
+    wager.status = wager.winnerId ? WagerStatus.WON : WagerStatus.REFUNDED;
+    wager.resultMessage = wager.winnerId
+      ? `Winner paid ${fromStroops(wager.totalPotStroops)} LYRIC`
+      : 'Draw — both stakes refunded';
+    const saved = await this.wagerRepository.save(wager);
+
+    return { success: true, wager: saved, message: saved.resultMessage };
   }
 
-  private contextFor(wager: Wager): EscrowContext {
+  /**
+   * Settles a wager from a match outcome: a winner, or a draw when
+   * `winnerId` is null.
+   */
+  async settle(sessionId: string, winnerId: string | null): Promise<WagerResult> {
+    return winnerId
+      ? this.resolveWagerWithWinner(sessionId, winnerId)
+      : this.resolveWagerAsDraw(sessionId);
+  }
+
+  async getWagerBySessionId(sessionId: string): Promise<Wager | null> {
+    return this.wagerRepository.findOne({
+      where: { sessionId },
+      relations: { playerA: true, playerB: true },
+      select: { playerA: { username: true }, playerB: { username: true } },
+    });
+  }
+
+  async getUserWagers(userId: string): Promise<Wager[]> {
+    return this.findUserWagers(userId);
+  }
+
+  async findUserWagers(
+    userId: string,
+    limit?: number,
+    offset?: number,
+  ): Promise<Wager[]> {
+    return this.wagerRepository.find(
+      this.historyOptions(userId, limit, offset),
+    );
+  }
+
+  async getUserWagerPage(userId: string, query: PaginationQueryDto) {
+    const limit = query.limit ?? DEFAULT_PAGE_SIZE;
+    const offset = query.offset ?? 0;
+    const [wagers, total] = await this.wagerRepository.findAndCount(
+      this.historyOptions(userId, limit, offset),
+    );
+    const data = await Promise.all(
+      wagers.map((wager) => this.toView(wager, userId)),
+    );
+    return toPaginated(data, total, limit, offset);
+  }
+
+  private historyOptions(userId: string, limit?: number, offset?: number) {
     return {
-      sessionId: wager.sessionId,
-      playerAId: wager.playerAId,
-      playerBId: wager.playerBId,
-      stake: wager.stakeStroops,
+      where: [{ playerAId: userId }, { playerBId: userId }],
+      relations: { playerA: true, playerB: true },
+      select: { playerA: { username: true }, playerB: { username: true } },
+      order: { createdAt: 'DESC', id: 'DESC' } as const,
+      take: limit,
+      skip: offset,
     };
   }
 
-  private async markFailed(wager: Wager, message: string): Promise<void> {
+  async toView(wager: Wager, userId: string): Promise<WagerViewDto> {
+    const isStellar = wager.settlementMode === 'stellar';
+    const network = this.configService.get<string>(
+      'STELLAR_NETWORK',
+      'testnet',
+    );
+    const transaction = (hash: string | null | undefined) =>
+      hash
+        ? {
+            hash,
+            explorerUrl:
+              isStellar && (network === 'public' || network === 'testnet')
+                ? `https://stellar.expert/explorer/${network}/tx/${encodeURIComponent(hash)}`
+                : null,
+          }
+        : null;
+
+    const pot =
+      isStellar && wager.escrowTxHash
+        ? await this.escrow?.getPot(wager.sessionId)
+        : null;
+    const opponent =
+      wager.playerAId === userId
+        ? wager.playerB
+        : wager.playerBId === userId
+          ? wager.playerA
+          : null;
+
+    return {
+      id: wager.id,
+      sessionId: wager.sessionId,
+      stake: {
+        stroops: wager.stakeStroops,
+        display: fromStroops(wager.stakeStroops),
+      },
+      totalPot: {
+        stroops: wager.totalPotStroops,
+        display: fromStroops(wager.totalPotStroops),
+      },
+      opponentUsername: opponent?.username ?? null,
+      status: wager.status,
+      escrow: transaction(wager.escrowTxHash),
+      playerAStake: transaction(wager.playerAStakeTxHash),
+      playerBStake: transaction(wager.playerBStakeTxHash),
+      settlement: transaction(wager.settlementTxHash),
+      claimDeadlineLedger: pot?.deadlineLedger || null,
+      stakeDeadline: wager.stakeDeadline ?? null,
+    };
+  }
+
+  /**
+   * Records a wager as failed with an operator-visible reason.
+   */
+  private async markFailed(wager: Wager, message: string): Promise<Wager> {
     wager.status = WagerStatus.FAILED;
     wager.resultMessage = message;
-    wager.resolvedAt = new Date();
-    await this.wagerRepository.save(wager);
-    this.logger.error(`Wager ${wager.id} failed: ${message}`);
-  }
-
-  private async requireUser(userId: string, label: string): Promise<User> {
-    const user = await this.userRepository.findOne({ where: { id: userId } });
-
-    if (!user) {
-      throw new NotFoundException(`${label} with ID ${userId} not found`);
-    }
-
-    return user;
-  }
-
-  private async requireWager(sessionId: string): Promise<Wager> {
-    const wager = await this.wagerRepository.findOne({
-      where: { sessionId },
-      relations: ['playerA', 'playerB'],
-    });
-
-    if (!wager) {
-      throw new NotFoundException(`Wager for session ${sessionId} not found`);
-    }
-
-    return wager;
+    this.logger.warn(`Wager ${wager.sessionId} failed: ${message}`);
+    return saveWager(this.wagerRepository, wager);
   }
 }

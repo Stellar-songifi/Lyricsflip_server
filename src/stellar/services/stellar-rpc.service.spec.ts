@@ -1,3 +1,4 @@
+import { runtimeEnv } from '../../config/runtime-env';
 import { Logger, ServiceUnavailableException } from '@nestjs/common';
 import {
   Account,
@@ -144,6 +145,47 @@ describe('StellarRpcService', () => {
       expect(result.confirmed).toBe(true);
     });
 
+    it('resubmits on TRY_AGAIN_LATER and succeeds once the queue clears', async () => {
+      const send = jest
+        .spyOn(rpc.Server.prototype, 'sendTransaction')
+        .mockResolvedValueOnce({
+          status: 'TRY_AGAIN_LATER',
+          hash: hashOf(transaction),
+        } as rpc.Api.SendTransactionResponse)
+        .mockResolvedValueOnce(pending(hashOf(transaction)));
+      jest
+        .spyOn(service as any, 'sleep')
+        .mockResolvedValue(undefined);
+      jest
+        .spyOn(service, 'waitForConfirmation')
+        .mockResolvedValue({ hash: hashOf(transaction), confirmed: true });
+
+      const result = await service.submit(transaction);
+
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(result.confirmed).toBe(true);
+    });
+
+    it('gives up without polling when TRY_AGAIN_LATER persists', async () => {
+      runtimeEnv().STELLAR_TRY_AGAIN_MAX_ATTEMPTS = '2';
+      const send = jest
+        .spyOn(rpc.Server.prototype, 'sendTransaction')
+        .mockResolvedValue({
+          status: 'TRY_AGAIN_LATER',
+          hash: hashOf(transaction),
+        } as rpc.Api.SendTransactionResponse);
+      jest.spyOn(service as any, 'sleep').mockResolvedValue(undefined);
+      const wait = jest.spyOn(service, 'waitForConfirmation');
+
+      const result = await service.submit(transaction);
+      delete runtimeEnv().STELLAR_TRY_AGAIN_MAX_ATTEMPTS;
+
+      expect(send).toHaveBeenCalledTimes(3);
+      expect(wait).not.toHaveBeenCalled();
+      expect(result.confirmed).toBe(false);
+      expect(result.error).toMatch(/TRY_AGAIN_LATER/);
+    });
+
     it('reports a network rejection without confirming', async () => {
       jest.spyOn(rpc.Server.prototype, 'sendTransaction').mockResolvedValue({
         status: 'ERROR',
@@ -268,6 +310,31 @@ describe('StellarRpcService', () => {
       });
     });
 
+    it('decodes the contract return value when there is one', async () => {
+      jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValue({
+        status: rpc.Api.GetTransactionStatus.SUCCESS,
+        ledger: 5,
+        returnValue: nativeToScVal(42n, { type: 'i128' }),
+      } as rpc.Api.GetTransactionResponse);
+
+      const result = await service.lookupTransaction('abc');
+
+      expect(result.returnValue).toBe(42n);
+    });
+
+    it('reports an on-chain failure as failed', async () => {
+      jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValue({
+        status: rpc.Api.GetTransactionStatus.FAILED,
+        ledger: 8,
+        resultXdr: { toXDR: () => 'AAAAAA==' },
+      } as unknown as rpc.Api.GetTransactionResponse);
+
+      const result = await service.lookupTransaction('abc');
+
+      expect(result).toMatchObject({ confirmed: false, ledger: 8 });
+      expect(result.error).toMatch(/Transaction failed on-chain/);
+    });
+
     it('reports a non-success status without throwing', async () => {
       jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValue({
         status: rpc.Api.GetTransactionStatus.NOT_FOUND,
@@ -354,6 +421,33 @@ describe('StellarRpcService', () => {
     });
   });
 
+  describe('resolveInclusionFee', () => {
+    afterEach(() => delete runtimeEnv().STELLAR_MAX_FEE);
+
+    it('uses observed p90 fee below the ceiling', async () => {
+      jest.spyOn(rpc.Server.prototype, 'getFeeStats').mockResolvedValue({
+        sorobanInclusionFee: { p90: '500' },
+      } as unknown as rpc.Api.GetFeeStatsResponse);
+      expect(await service.resolveInclusionFee()).toBe('500');
+    });
+
+    it('caps the fee at STELLAR_MAX_FEE', async () => {
+      runtimeEnv().STELLAR_MAX_FEE = '300';
+      jest.spyOn(rpc.Server.prototype, 'getFeeStats').mockResolvedValue({
+        sorobanInclusionFee: { p90: '500' },
+      } as unknown as rpc.Api.GetFeeStatsResponse);
+      expect(await service.resolveInclusionFee()).toBe('300');
+    });
+
+    it('falls back to the ceiling when fee stats fail', async () => {
+      runtimeEnv().STELLAR_MAX_FEE = '700';
+      jest
+        .spyOn(rpc.Server.prototype, 'getFeeStats')
+        .mockRejectedValue(new Error('down'));
+      expect(await service.resolveInclusionFee()).toBe('700');
+    });
+  });
+
   describe('isHealthy', () => {
     it('is true only when the endpoint reports healthy', async () => {
       const health = jest.spyOn(rpc.Server.prototype, 'getHealth');
@@ -375,6 +469,147 @@ describe('StellarRpcService', () => {
         .mockRejectedValue(new Error('ECONNREFUSED'));
 
       expect(await service.isHealthy()).toBe(false);
+    });
+  });
+
+  describe('feeCharged', () => {
+    it('returns the fee charged by a successful transaction', async () => {
+      jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValue({
+        status: rpc.Api.GetTransactionStatus.SUCCESS,
+        ledger: 12,
+        resultXdr: { toXDR: () => 'AAAAAA==' },
+        feeCharged: '1234',
+      } as unknown as rpc.Api.GetTransactionResponse);
+
+      expect(await service.feeCharged('abc')).toBe('1234');
+    });
+
+    it('returns null when the fee is not reported', async () => {
+      jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValue({
+        status: rpc.Api.GetTransactionStatus.SUCCESS,
+        ledger: 12,
+      } as rpc.Api.GetTransactionResponse);
+
+      expect(await service.feeCharged('abc')).toBeNull();
+    });
+
+    it('returns null rather than throwing when the lookup fails', async () => {
+      jest
+        .spyOn(rpc.Server.prototype, 'getTransaction')
+        .mockRejectedValue(new Error('502 bad gateway'));
+
+      expect(await service.feeCharged('abc')).toBeNull();
+    });
+  });
+
+  describe('sleep', () => {
+    it('resolves after the requested delay', async () => {
+      jest.useFakeTimers();
+      try {
+        const pending = (service as any).sleep(1000);
+        jest.advanceTimersByTime(1000);
+        await expect(pending).resolves.toBeUndefined();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('OpenTelemetry manual spans', () => {
+    it('records transaction_hash and attempt_count attributes on submit', async () => {
+      const mockSpan = {
+        setAttribute: jest.fn(),
+        setAttributes: jest.fn(),
+        setStatus: jest.fn(),
+        recordException: jest.fn(),
+        end: jest.fn(),
+      };
+      const api = require('@opentelemetry/api');
+      const getTracerSpy = jest.spyOn(api.trace, 'getTracer').mockReturnValue({
+        startSpan: jest.fn().mockReturnValue(mockSpan),
+      } as any);
+
+      jest.spyOn(rpc.Server.prototype, 'sendTransaction').mockResolvedValue({
+        status: 'PENDING',
+        hash: hashOf(transaction),
+      } as rpc.Api.SendTransactionResponse);
+      jest.spyOn(service, 'waitForConfirmation').mockResolvedValue({
+        hash: hashOf(transaction),
+        confirmed: true,
+      });
+
+      await service.submit(transaction);
+
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+        'transaction_hash',
+        hashOf(transaction),
+      );
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith('attempt_count', 1);
+      expect(mockSpan.end).toHaveBeenCalled();
+
+      getTracerSpy.mockRestore();
+    });
+
+    it('records transaction_hash and attempt_count attributes on waitForConfirmation', async () => {
+      const mockSpan = {
+        setAttribute: jest.fn(),
+        setAttributes: jest.fn(),
+        setStatus: jest.fn(),
+        recordException: jest.fn(),
+        end: jest.fn(),
+      };
+      const api = require('@opentelemetry/api');
+      const getTracerSpy = jest.spyOn(api.trace, 'getTracer').mockReturnValue({
+        startSpan: jest.fn().mockReturnValue(mockSpan),
+      } as any);
+
+      jest.spyOn(rpc.Server.prototype, 'pollTransaction').mockResolvedValue({
+        status: rpc.Api.GetTransactionStatus.SUCCESS,
+        ledger: 100,
+      } as rpc.Api.GetTransactionResponse);
+
+      await service.waitForConfirmation('test-tx-hash');
+
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+        'transaction_hash',
+        'test-tx-hash',
+      );
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+        'attempt_count',
+        expect.any(Number),
+      );
+      expect(mockSpan.end).toHaveBeenCalled();
+
+      getTracerSpy.mockRestore();
+    });
+
+    it('records transaction_hash attributes on lookupTransaction', async () => {
+      const mockSpan = {
+        setAttribute: jest.fn(),
+        setAttributes: jest.fn(),
+        setStatus: jest.fn(),
+        recordException: jest.fn(),
+        end: jest.fn(),
+      };
+      const api = require('@opentelemetry/api');
+      const getTracerSpy = jest.spyOn(api.trace, 'getTracer').mockReturnValue({
+        startSpan: jest.fn().mockReturnValue(mockSpan),
+      } as any);
+
+      jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValue({
+        status: rpc.Api.GetTransactionStatus.SUCCESS,
+        ledger: 100,
+      } as rpc.Api.GetTransactionResponse);
+
+      await service.lookupTransaction('lookup-tx-hash');
+
+      expect(mockSpan.setAttribute).toHaveBeenCalledWith(
+        'transaction_hash',
+        'lookup-tx-hash',
+      );
+      expect(mockSpan.end).toHaveBeenCalled();
+
+      getTracerSpy.mockRestore();
     });
   });
 });

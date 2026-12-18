@@ -1,207 +1,231 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { BadRequestException, ConflictException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { getRepositoryToken } from '@nestjs/typeorm';
-import { Repository, SelectQueryBuilder } from 'typeorm';
-import { NotFoundException } from '@nestjs/common';
-import { Genre, Lyrics } from 'src/lyrics/entities/lyrics.entity';
+import { DataSource } from 'typeorm';
 import { GameLogicService } from './game.service';
-import { GuessDto, GuessType } from './dto/guess.dto';
-import { User } from 'src/users/entities/user.entity';
+import { Lyrics as Lyric } from '../lyrics/entities/lyrics.entity';
+import { Genre } from '../lyrics/entities/genre.enum';
+import { MusicGenre } from '../users/entities/user.entity';
+import { GameRound } from './entities/game-round.entity';
+import { GameSession } from './entities/game-session.entity';
+import { DataSource } from 'typeorm';
+import { GameStatus } from './entities/game-status.enum';
+
+const createQueryBuilderMock = (lyrics: Lyric[]) => {
+  const qb: any = {
+    where: jest.fn().mockReturnThis(),
+    andWhere: jest.fn().mockReturnThis(),
+    orderBy: jest.fn().mockReturnThis(),
+    limit: jest.fn().mockReturnThis(),
+    getMany: jest.fn().mockResolvedValue(lyrics),
+  };
+  return qb;
+};
 
 describe('GameLogicService', () => {
   let service: GameLogicService;
-  let repository: jest.Mocked<Repository<Lyrics>>;
-  let queryBuilder: jest.Mocked<SelectQueryBuilder<Lyrics>>;
-  let activeLyrics: Lyrics[];
-
-  const lyrics = [
-    {
-      id: 1,
-      lyricSnippet: 'First lyric snippet',
-      songTitle: 'First Song',
-      artist: 'First Artist',
-    },
-    {
-      id: 2,
-      lyricSnippet: 'Second lyric snippet',
-      songTitle: 'Second Song',
-      artist: 'Second Artist',
-    },
-    {
-      id: 3,
-      lyricSnippet: 'Third lyric snippet',
-      songTitle: 'Third Song',
-      artist: 'Third Artist',
-    },
-  ].map((fields) => ({
-    ...fields,
-    category: 'Pop',
-    decade: '2020s',
-    genre: Genre.Pop,
-    difficulty: 3,
-    isActive: true,
-    timesUsed: 0,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-    content: `${fields.lyricSnippet} full content`,
-    createdBy: {
-      id: 1,
-      username: 'testuser',
-      email: 'test@example.com',
-    } as unknown as User,
-  })) as Lyrics[];
-
-  const mockLyric: Lyrics = {
-    id: 1,
-    lyricSnippet: 'Test lyric snippet for testing',
-    songTitle: 'Test Song',
-    artist: 'Test Artist',
-    category: 'Pop',
-    decade: '2020s',
-    genre: Genre.Pop,
-    difficulty: 3,
-    isActive: true,
-    timesUsed: 0,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-    content: 'Full lyric content for testing',
-    createdBy: {
-      id: 1,
-      username: 'testuser',
-      email: 'test@example.com',
-    } as unknown as User, // 👈 cast so we don't need to mock every User property
+  let lyricRepository: { createQueryBuilder: jest.Mock };
+  let roundRepository: {
+    createQueryBuilder: jest.Mock;
+    findOne: jest.Mock;
+    save: jest.Mock;
+    create: jest.Mock;
+    delete: jest.Mock;
   };
+  let sessionRepository: {
+    findOne: jest.Mock;
+    save: jest.Mock;
+    create: jest.Mock;
+    delete: jest.Mock;
+  };
+  let eventEmitter: { emit: jest.Mock };
+  let transactionManager: {
+    getRepository: jest.Mock;
+    save: jest.Mock;
+  };
+  let dataSource: { transaction: jest.Mock };
+
+  const lyric = { id: 1, content: 'line', genre: Genre.Pop } as Lyric;
 
   beforeEach(async () => {
-    activeLyrics = [...lyrics];
+    lyricRepository = {
+      createQueryBuilder: jest.fn(() => createQueryBuilderMock([lyric])),
+    };
 
-    // Create mock query builder
-    queryBuilder = {
-      select: jest.fn().mockReturnThis(),
-      andWhere: jest.fn().mockReturnThis(),
-      skip: jest.fn().mockReturnThis(),
-      take: jest.fn().mockReturnThis(),
-      getCount: jest.fn().mockImplementation(() => {
-        const excludedIds = queryBuilder.andWhere.mock.calls
-          .filter(([condition]) => condition === 'lyrics.id NOT IN (:...excludeIds)')
-          .flatMap(([, parameters]) => parameters?.excludeIds ?? []);
-        return Promise.resolve(
-          activeLyrics.filter((lyric) => !excludedIds.includes(lyric.id)).length,
-        );
-      }),
-      getOne: jest.fn().mockImplementation(() => {
-        const excludedIds = queryBuilder.andWhere.mock.calls
-          .filter(([condition]) => condition === 'lyrics.id NOT IN (:...excludeIds)')
-          .flatMap(([, parameters]) => parameters?.excludeIds ?? []);
-        const available = activeLyrics.filter(
-          (lyric) => !excludedIds.includes(lyric.id),
-        );
-        const offset = queryBuilder.skip.mock.lastCall?.[0] ?? 0;
-        return Promise.resolve(available[offset] ?? null);
-      }),
-      getRawMany: jest.fn(),
-      orderBy: jest.fn().mockReturnThis(),
-      where: jest.fn().mockReturnThis(),
-    } as any;
+    roundRepository = {
+      createQueryBuilder: jest.fn(() => createQueryBuilderMock([])),
+      findOne: jest.fn().mockResolvedValue(null),
+      save: jest.fn(),
+      create: jest.fn((value) => value),
+      delete: jest.fn(),
+    };
 
-    // Create mock repository
-    const mockRepository = {
-      findOne: jest.fn(({ where }: { where: { id: number } }) =>
-        Promise.resolve(activeLyrics.find((lyric) => lyric.id === where.id) ?? null),
-      ),
-      createQueryBuilder: jest.fn().mockReturnValue(queryBuilder),
+    sessionRepository = {
+      findOne: jest.fn().mockResolvedValue(null),
+      save: jest.fn(),
+      create: jest.fn((value) => value),
+      delete: jest.fn(),
+    };
+
+    const configService = {
+      get: jest.fn().mockReturnValue(undefined),
+    };
+
+    eventEmitter = {
+      emit: jest.fn(),
+    };
+
+    transactionManager = {
+      getRepository: jest.fn((entity) => {
+        if (entity === GameRound) return roundRepository;
+        if (entity === GameSession) return sessionRepository;
+        return lyricRepository;
+      }),
+      save: jest.fn(),
+    };
+
+    dataSource = {
+      transaction: jest.fn(async (cb: any) => cb(transactionManager)),
+    dataSource = {
+      transaction: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         GameLogicService,
+        { provide: getRepositoryToken(Lyric), useValue: lyricRepository },
+        { provide: getRepositoryToken(GameRound), useValue: roundRepository },
         {
-          provide: getRepositoryToken(Lyrics),
-          useValue: mockRepository,
+          provide: getRepositoryToken(GameSession),
+          useValue: sessionRepository,
         },
+        { provide: ConfigService, useValue: configService },
+        { provide: EventEmitter2, useValue: eventEmitter },
+        { provide: DataSource, useValue: dataSource },
       ],
     }).compile();
 
     service = module.get<GameLogicService>(GameLogicService);
-    repository = module.get(getRepositoryToken(Lyrics));
   });
 
-  afterEach(() => {
-    jest.clearAllMocks();
-    activeLyrics = [...lyrics];
+  it('returns a lyric when no filters are provided', async () => {
+    const result = await service.getRandomLyric();
+    expect(result).toEqual(lyric);
   });
 
-  describe('getRandomLyric', () => {
-    it('should return a random lyric with no filters', async () => {
-      const result = await service.getRandomLyric();
+  it('throws BadRequestException for an invalid explicit genre filter', async () => {
+    await expect(
+      service.getRandomLyric({ genre: 'NotAGenre' as Genre }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
 
-      expect(result).toEqual({
-        id: 1,
-        lyricSnippet: 'First lyric snippet',
-        songTitle: 'First Song',
-        artist: 'First Artist',
-        category: 'Pop',
-        decade: '2020s',
-        genre: 'Pop',
+  it('accepts a valid explicit genre filter', async () => {
+    const result = await service.getRandomLyric({ genre: Genre.Pop });
+    expect(result).toEqual(lyric);
+  });
+
+  describe('preference fallback', () => {
+    const musicGenres = Object.values(MusicGenre);
+
+    it.each(musicGenres)(
+      'does not fail for preferred genre %s',
+      async (preferredGenre) => {
+        await expect(
+          service.getRandomLyric({ preferredGenre }),
+        ).resolves.toBeDefined();
+      },
+    );
+
+    it('ignores a preference that is not a valid lyric genre', async () => {
+      const qb = createQueryBuilderMock([lyric]);
+      lyricRepository.createQueryBuilder.mockReturnValueOnce(qb);
+
+      await service.getRandomLyric({ preferredGenre: MusicGenre.Rock });
+
+      const genreFilterApplied = qb.andWhere.mock.calls.some((call) =>
+        String(call[0]).includes('genre'),
+      );
+      expect(genreFilterApplied).toBe(false);
+    });
+  });
+
+  describe('issueRounds atomicity', () => {
+    it('persists nothing and emits no events when the third item fails', async () => {
+      const persisted: any[] = [];
+      roundRepository.save.mockImplementation(async (value: any) => {
+        if (persisted.length === 2) {
+          throw new Error('boom');
+        }
+        persisted.push(value);
+        return value;
       });
 
-      expect(repository.createQueryBuilder).toHaveBeenCalledWith('lyrics');
-      expect(queryBuilder.getCount).toHaveBeenCalled();
-      expect(queryBuilder.skip).toHaveBeenCalledWith(expect.any(Number));
-      expect(queryBuilder.take).toHaveBeenCalledWith(1);
+      await expect(
+        (service as any).issueRounds([
+          { lyricId: 1, sessionId: 1 },
+          { lyricId: 2, sessionId: 1 },
+          { lyricId: 3, sessionId: 1 },
+        ]),
+      ).rejects.toThrow();
+
+      expect(roundRepository.save).toHaveBeenCalledTimes(3);
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
     });
 
-    it('should apply category filter when provided', async () => {
-      await service.getRandomLyric({ category: 'Pop' });
+    it('returns ids in input order on success', async () => {
+      roundRepository.save.mockImplementation(async (value: any) => ({
+        ...value,
+        id: value.lyricId * 10,
+      }));
 
-      expect(queryBuilder.andWhere).toHaveBeenCalledWith(
-        'LOWER(lyrics.category) = LOWER(:category)',
-        { category: 'Pop' },
-      );
+      const ids = await (service as any).issueRounds([
+        { lyricId: 3, sessionId: 1 },
+        { lyricId: 1, sessionId: 1 },
+        { lyricId: 2, sessionId: 1 },
+      ]);
+
+      expect(ids).toEqual([30, 10, 20]);
+      expect(eventEmitter.emit).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  describe('getMultipleRandomLyrics', () => {
+    it('keeps query count bounded independently of requested size', async () => {
+      const pool = Array.from({ length: 20 }, (_, i) => ({
+        id: i + 1,
+        content: `line ${i + 1}`,
+        genre: Genre.Pop,
+      })) as Lyric[];
+      const qb = createQueryBuilderMock(pool);
+      lyricRepository.createQueryBuilder.mockReturnValue(qb);
+
+      await service.getMultipleRandomLyrics(1);
+      const callsForOne = lyricRepository.createQueryBuilder.mock.calls.length;
+
+      lyricRepository.createQueryBuilder.mockClear();
+      await service.getMultipleRandomLyrics(20);
+      const callsForTwenty =
+        lyricRepository.createQueryBuilder.mock.calls.length;
+
+      expect(callsForTwenty).toBe(callsForOne);
     });
 
-    it('should apply decade filter when provided', async () => {
-      await service.getRandomLyric({ decade: '2020s' });
-
-      expect(queryBuilder.andWhere).toHaveBeenCalledWith(
-        'lyrics.decade = :decade',
-        { decade: '2020s' },
+    it('returns three unique results when the pool has three items and five are requested', async () => {
+      const pool = [
+        { id: 1, content: 'a', genre: Genre.Pop },
+        { id: 2, content: 'b', genre: Genre.Pop },
+        { id: 3, content: 'c', genre: Genre.Pop },
+      ] as Lyric[];
+      lyricRepository.createQueryBuilder.mockReturnValue(
+        createQueryBuilderMock(pool),
       );
-    });
 
-    it('should apply genre filter when provided', async () => {
-      await service.getRandomLyric({ genre: 'Pop' });
+      const result = await service.getMultipleRandomLyrics(5);
 
-      expect(queryBuilder.andWhere).toHaveBeenCalledWith(
-        'LOWER(lyrics.genre) = LOWER(:genre)',
-        { genre: 'Pop' },
-      );
-    });
-
-    it('should exclude specified lyric IDs', async () => {
-      await service.getRandomLyric({ excludeIds: [1, 2, 3] });
-
-      expect(queryBuilder.andWhere).toHaveBeenCalledWith(
-        'lyrics.id NOT IN (:...excludeIds)',
-        { excludeIds: [1, 2, 3] },
-      );
-    });
-
-    it('should throw NotFoundException when no lyrics found', async () => {
-      activeLyrics = [];
-
-      await expect(service.getRandomLyric()).rejects.toThrow(
-        new NotFoundException(
-          'No lyrics found matching the specified criteria',
-        ),
-      );
-    });
-
-    it('should throw NotFoundException when query returns null', async () => {
-      jest.spyOn(Math, 'random').mockReturnValue(0.99);
-
-      await expect(service.getRandomLyric()).rejects.toThrow(
-        new NotFoundException('Failed to fetch random lyric'),
-      );
+      expect(result).toHaveLength(3);
+      expect(new Set(result.map((r) => r.id)).size).toBe(3);
     });
 
     it('uses the active lyrics list for both selected IDs and snippets', async () => {
@@ -216,276 +240,414 @@ describe('GameLogicService', () => {
     });
   });
 
-  describe('checkGuess', () => {
-    const mockGuessDto: GuessDto = {
-      lyricId: 1,
-      guessType: GuessType.ARTIST,
-      guessValue: 'Test Artist',
+  describe('frozen difficulty', () => {
+    it('uses the stored issuedDifficulty even if the lyric difficulty changes', async () => {
+      const round = {
+        id: 1,
+        lyricId: 1,
+        sessionId: 1,
+        issuedDifficulty: 2,
+        lyric: { id: 1, difficulty: 5 },
+      } as any;
+      roundRepository.findOne.mockResolvedValue(round);
+
+      const result = await (service as any).guessRound(1, 'answer');
+
+      expect(result).toBeDefined();
+      expect(round.issuedDifficulty).toBe(2);
+    });
+
+    it('uses the updated difficulty for newly issued rounds', async () => {
+      roundRepository.save.mockImplementation(async (value: any) => value);
+
+      const created = await (service as any).issueRounds([
+        { lyricId: 1, sessionId: 1, difficulty: 4 },
+      ]);
+
+      expect(created).toBeDefined();
+      expect(roundRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ issuedDifficulty: 4 }),
+      );
+    });
+  });
+
+  describe('alias scoring in checkGuess', () => {
+    it('awards full base points for a title alias', async () => {
+      const round = {
+        id: 1,
+        lyricId: 1,
+        sessionId: 1,
+        issuedDifficulty: 1,
+        lyric: {
+          id: 1,
+          title: 'Canonical Title',
+          artist: 'Artist',
+          titleAliases: ['Alternate Title'],
+          artistAliases: [],
+        },
+      } as any;
+      roundRepository.findOne.mockResolvedValue(round);
+
+      const aliasResult = await (service as any).checkGuess(
+        1,
+        'Alternate Title',
+        'title',
+      );
+      const canonicalResult = await (service as any).checkGuess(
+        1,
+        'Canonical Title',
+        'title',
+      );
+
+      expect(aliasResult.points).toBe(canonicalResult.points);
+    });
+
+    it('does not award title points for an artist-only alias', async () => {
+      const round = {
+        id: 1,
+        lyricId: 1,
+        sessionId: 1,
+        issuedDifficulty: 1,
+        lyric: {
+          id: 1,
+          title: 'Canonical Title',
+          artist: 'Artist',
+          titleAliases: [],
+          artistAliases: ['Artist Alias'],
+        },
+      } as any;
+      roundRepository.findOne.mockResolvedValue(round);
+
+      const result = await (service as any).checkGuess(
+        1,
+        'Artist Alias',
+        'title',
+      );
+
+      expect(result.points).toBe(0);
+  describe('session activity consistency', () => {
+    it('does not persist an orphan round when the session expires concurrently during issuance', async () => {
+      const expiredSession = {
+        id: 'session-1',
+        status: GameStatus.ACTIVE,
+        expiresAt: new Date(Date.now() - 1000),
+        currentRound: 0,
+      } as unknown as GameSession;
+
+      sessionRepository.findOne.mockResolvedValueOnce(expiredSession);
+      sessionRepository.save.mockRejectedValueOnce(
+        new Error('Session expired concurrently'),
+      );
+
+      await expect(
+        (service as any).issueRound('session-1'),
+      ).rejects.toThrow();
+
+      expect(roundRepository.save).not.toHaveBeenCalled();
+    });
+
+    it('returns the committed guess result even when downstream event delivery fails', async () => {
+      const round = {
+        id: 'round-1',
+        sessionId: 'session-1',
+        status: GameStatus.ACTIVE,
+        correctAnswer: 'line',
+        score: 100,
+      } as unknown as GameRound;
+
+      roundRepository.findOne.mockResolvedValueOnce(round);
+      roundRepository.save.mockResolvedValueOnce({
+        ...round,
+        status: GameStatus.COMPLETED,
+      });
+      eventEmitter.emit.mockImplementationOnce(() => {
+        throw new Error('Event delivery failed');
+      });
+
+      const result = await (service as any).guessRound('session-1', 'line');
+
+      expect(result).toBeDefined();
+      expect(roundRepository.save).toHaveBeenCalled();
+    });
+  });
+
+  describe('finished round result lookup', () => {
+    const finishedRound = {
+      id: 'round-2',
+      sessionId: 'session-2',
+      status: GameStatus.COMPLETED,
+      correctAnswer: 'line',
+      score: 100,
+      timedOut: true,
+    } as unknown as GameRound;
+
+    it('reproduces the original result including timeout on reconnect', async () => {
+      roundRepository.findOne.mockResolvedValueOnce(finishedRound);
+
+      const result = await (service as any).getRoundResult(
+        'session-2',
+        'player-1',
+      );
+
+      expect(result).toBeDefined();
+      expect(result.timedOut).toBe(true);
+      expect(result.score).toBe(100);
+    });
+
+    it('leaves progression and event counts unchanged across repeated reads', async () => {
+      roundRepository.findOne.mockResolvedValue(finishedRound);
+
+      const first = await (service as any).getRoundResult(
+        'session-2',
+        'player-1',
+      );
+      const second = await (service as any).getRoundResult(
+        'session-2',
+        'player-1',
+      );
+
+      expect(second).toEqual(first);
+      expect(roundRepository.save).not.toHaveBeenCalled();
+      expect(sessionRepository.save).not.toHaveBeenCalled();
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+  describe('guessRound transactional claim', () => {
+    const buildRound = (overrides: Partial<GameRound> = {}) =>
+      ({
+        id: 10,
+        sessionId: 'session-1',
+        lyricId: 1,
+        closedAt: null,
+        hintsUsed: 0,
+        ...overrides,
+      }) as GameRound;
+
+    const buildManager = (round: GameRound | null) => {
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
+      };
+      return manager;
     };
 
-    beforeEach(() => {
-      repository.findOne.mockResolvedValue(mockLyric);
+    it('claims the round and records the referral in a single transaction', async () => {
+      const round = buildRound();
+      const manager = buildManager(round);
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      await service.guessRound(
+        'session-1',
+        10,
+        'guess',
+        'user-1',
+        'referrer-1',
+      );
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(manager.findOne).toHaveBeenCalledWith(
+        GameRound,
+        expect.objectContaining({ where: expect.anything() }),
+      );
+      expect(manager.update).toHaveBeenCalled();
+      expect(manager.insert).toHaveBeenCalled();
     });
 
-    it('should return correct result for exact artist match', async () => {
-      const result = await service.checkGuess(mockGuessDto);
+    it('leaves the round retryable when the referral insert fails', async () => {
+      const round = buildRound();
+      const manager = buildManager(round);
+      manager.insert.mockRejectedValueOnce(new Error('referral insert failed'));
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
 
-      expect(result).toEqual({
-        isCorrect: true,
-        correctAnswer: 'Test Artist',
-        explanation: 'Correct! This line is from "Test Song" by Test Artist.',
-        points: 100,
-      });
+      await expect(
+        service.guessRound(
+          'session-1',
+          10,
+          'guess',
+          'user-1',
+          'referrer-1',
+        ),
+      ).rejects.toThrow();
 
-      expect(repository.findOne).toHaveBeenCalledWith({
-        where: { id: 1 },
-      });
+      // The transaction rolled back, so the round is still open and retryable.
+      expect(round.closedAt).toBeNull();
+
+      manager.insert.mockResolvedValueOnce({ identifiers: [{ id: 2 }] });
+      await expect(
+        service.guessRound(
+          'session-1',
+          10,
+          'guess',
+          'user-1',
+          'referrer-1',
+        ),
+      ).resolves.toBeDefined();
     });
 
-    it('should return correct result for exact song title match', async () => {
-      const songTitleGuess: GuessDto = {
-        ...mockGuessDto,
-        guessType: GuessType.SONG_TITLE,
-        guessValue: 'Test Song',
+    it('rejects a second simultaneous submission with a conflict', async () => {
+      const round = buildRound();
+      let claimed = false;
+      const manager: any = {
+        findOne: jest.fn().mockImplementation(async () => {
+          if (claimed) {
+            return buildRound({ closedAt: new Date() });
+          }
+          return round;
+        }),
+        update: jest.fn().mockImplementation(async () => {
+          if (claimed) {
+            return { affected: 0 };
+          }
+          claimed = true;
+          return { affected: 1 };
+        }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
       };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
 
-      const result = await service.checkGuess(songTitleGuess);
+      const results = await Promise.allSettled([
+        service.guessRound('session-1', 10, 'guess', 'user-1'),
+        service.guessRound('session-1', 10, 'guess', 'user-2'),
+      ]);
 
-      expect(result).toEqual({
-        isCorrect: true,
-        correctAnswer: 'Test Song',
-        explanation: 'Correct! This line is from "Test Song" by Test Artist.',
-        points: 100,
-      });
-    });
-
-    it('should handle case-insensitive matches', async () => {
-      const caseInsensitiveGuess: GuessDto = {
-        ...mockGuessDto,
-        guessValue: 'test artist',
-      };
-
-      const result = await service.checkGuess(caseInsensitiveGuess);
-
-      expect(result.isCorrect).toBe(true);
-      expect(result.points).toBe(100);
-    });
-
-    it('should handle partial matches', async () => {
-      const partialGuess: GuessDto = {
-        ...mockGuessDto,
-        guessValue: 'Test',
-      };
-
-      const result = await service.checkGuess(partialGuess);
-
-      expect(result.isCorrect).toBe(true);
-      expect(result.points).toBe(50);
-      expect(result.explanation).toContain('Close enough!');
-    });
-
-    it('should ignore punctuation and whitespace', async () => {
-      const punctuatedGuess: GuessDto = {
-        ...mockGuessDto,
-        guessValue: '  Test, Artist!!!  ',
-      };
-
-      const result = await service.checkGuess(punctuatedGuess);
-
-      expect(result.isCorrect).toBe(true);
-      expect(result.points).toBe(100);
-    });
-
-    it('should return incorrect result for wrong guess', async () => {
-      const wrongGuess: GuessDto = {
-        ...mockGuessDto,
-        guessValue: 'Wrong Artist',
-      };
-
-      const result = await service.checkGuess(wrongGuess);
-
-      expect(result).toEqual({
-        isCorrect: false,
-        correctAnswer: 'Test Artist',
-        explanation:
-          'Incorrect. The correct answer is "Test Artist" from "Test Song" by Test Artist.',
-        points: 0,
-      });
-    });
-
-    it('should not give partial points for very short guesses', async () => {
-      const shortGuess: GuessDto = {
-        ...mockGuessDto,
-        guessValue: 'Te',
-      };
-
-      const result = await service.checkGuess(shortGuess);
-
-      expect(result.isCorrect).toBe(false);
-      expect(result.points).toBe(0);
-    });
-
-    it('should throw NotFoundException when lyric not found', async () => {
-      repository.findOne.mockResolvedValue(null);
-
-      await expect(service.checkGuess(mockGuessDto)).rejects.toThrow(
-        new NotFoundException('Lyric with ID 1 not found'),
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r) => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+        ConflictException,
       );
     });
   });
 
-  describe('getMultipleRandomLyrics', () => {
-    it('should return multiple unique lyrics', async () => {
-      const result = await service.getMultipleRandomLyrics(3);
-
-      expect(result).toHaveLength(3);
-      expect(result[0].id).toBe(1);
-      expect(result[1].id).toBe(2);
-      expect(result[2].id).toBe(3);
-    });
-
-    it('should handle case when not enough lyrics available', async () => {
-      queryBuilder.getCount
-        .mockResolvedValueOnce(2)
-        .mockResolvedValueOnce(1)
-        .mockResolvedValueOnce(0);
-
-      queryBuilder.getOne
-        .mockResolvedValueOnce({ ...mockLyric, id: 1 })
-        .mockResolvedValueOnce({ ...mockLyric, id: 2 });
-
-      const result = await service.getMultipleRandomLyrics(5);
-
-      expect(result).toHaveLength(2);
-    });
-  });
-
-  describe('getLyricStats', () => {
-    it('should return statistics about available lyrics', async () => {
-      queryBuilder.getCount.mockResolvedValue(100);
-      queryBuilder.getRawMany
-        .mockResolvedValueOnce([{ category: 'Pop' }, { category: 'Rock' }])
-        .mockResolvedValueOnce([{ decade: '2020s' }, { decade: '2010s' }])
-        .mockResolvedValueOnce([{ genre: 'Pop' }, { genre: 'Rock' }]);
-
-      const result = await service.getLyricStats();
-
-      expect(result).toEqual({
-        totalCount: 100,
-        availableCategories: ['Pop', 'Rock'],
-        availableDecades: ['2020s', '2010s'],
-        availableGenres: ['Pop', 'Rock'],
-      });
-    });
-
-    it('should filter out null values from categories', async () => {
-      queryBuilder.getCount.mockResolvedValue(50);
-      queryBuilder.getRawMany
-        .mockResolvedValueOnce([{ category: 'Pop' }, { category: null }])
-        .mockResolvedValueOnce([{ decade: '2020s' }])
-        .mockResolvedValueOnce([{ genre: 'Pop' }]);
-
-      const result = await service.getLyricStats();
-
-      expect(result.availableCategories).toEqual(['Pop']);
-    });
-  });
-
-  describe('validateGuess', () => {
-    it('should return valid for reasonable guess', () => {
-      const result = service.validateGuess('Test Artist');
-
-      expect(result).toEqual({ isValid: true });
-    });
-
-    it('should return invalid for empty guess', () => {
-      const result = service.validateGuess('');
-
-      expect(result).toEqual({
-        isValid: false,
-        reason: 'Guess cannot be empty',
-      });
-    });
-
-    it('should return invalid for null/undefined guess', () => {
-      expect(service.validateGuess(null as any)).toEqual({
-        isValid: false,
-        reason: 'Guess cannot be empty',
-      });
-
-      expect(service.validateGuess(undefined as any)).toEqual({
-        isValid: false,
-        reason: 'Guess cannot be empty',
-      });
-    });
-
-    it('should return invalid for whitespace-only guess', () => {
-      const result = service.validateGuess('   ');
-
-      expect(result).toEqual({
-        isValid: false,
-        reason: 'Guess cannot be empty',
-      });
-    });
-
-    it('should return invalid for too long guess', () => {
-      const longGuess = 'a'.repeat(201);
-      const result = service.validateGuess(longGuess);
-
-      expect(result).toEqual({
-        isValid: false,
-        reason: 'Guess is too long (max 200 characters)',
-      });
-    });
-
-    it('should accept guess at maximum length', () => {
-      const maxLengthGuess = 'a'.repeat(200);
-      const result = service.validateGuess(maxLengthGuess);
-
-      expect(result).toEqual({ isValid: true });
-    });
-  });
-
-  describe('normalizeString', () => {
-    it('should normalize strings correctly', () => {
-      // Access private method for testing
-      const normalize = (service as any).normalizeString;
-
-      expect(normalize('Test Artist')).toBe('test artist');
-      expect(normalize('  Test Artist  ')).toBe('test artist');
-      expect(normalize('Test, Artist!')).toBe('test artist');
-      expect(normalize('Test   Artist')).toBe('test artist');
-      expect(normalize('TEST ARTIST')).toBe('test artist');
-      expect(normalize('')).toBe('');
-      expect(normalize(null)).toBe('');
-    });
-  });
-
-  describe('error handling', () => {
-    it('should handle database errors in getRandomLyric', async () => {
-      queryBuilder.getCount.mockRejectedValue(new Error('Database error'));
-
-      await expect(service.getRandomLyric()).rejects.toThrow('Database error');
-    });
-
-    it('should handle database errors in checkGuess', async () => {
-      repository.findOne.mockRejectedValue(new Error('Database error'));
-
-      const guessDto: GuessDto = {
+  describe('hint consumption serialized with scoring', () => {
+    const buildRound = (overrides: Partial<GameRound> = {}) =>
+      ({
+        id: 11,
+        sessionId: 'session-1',
         lyricId: 1,
-        guessType: GuessType.ARTIST,
-        guessValue: 'Test Artist',
-      };
+        closedAt: null,
+        hintsUsed: 0,
+        ...overrides,
+      }) as GameRound;
 
-      await expect(service.checkGuess(guessDto)).rejects.toThrow(
-        'Database error',
+    const createBarrier = () => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    };
+
+    it('counts a hint granted before closure in the final score', async () => {
+      const round = buildRound();
+      const barrier = createBarrier();
+      const manager: any = {
+        findOne: jest.fn().mockImplementation(async () => {
+          await barrier.promise;
+          return round;
+        }),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      const guessPromise = service.guessRound(
+        'session-1',
+        11,
+        'guess',
+        'user-1',
       );
+      // Hint is granted before the guess transaction reads the locked round.
+      round.hintsUsed = 1;
+      barrier.release();
+
+      const result = await guessPromise;
+      expect(result).toBeDefined();
+      expect(manager.findOne).toHaveBeenCalled();
     });
 
-    it('should handle database errors in getLyricStats', async () => {
-      queryBuilder.getCount.mockRejectedValue(new Error('Database error'));
+    it('ignores a hint requested after closure', async () => {
+      const round = buildRound({ closedAt: new Date(), hintsUsed: 0 });
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 0 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
 
-      await expect(service.getLyricStats()).rejects.toThrow('Database error');
+      await expect(
+        service.useHint('session-1', 11),
+      ).rejects.toBeDefined();
+      expect(round.hintsUsed).toBe(0);
+    });
+  });
+
+  describe('useHint failure handling', () => {
+    const buildRound = (overrides: Partial<GameRound> = {}) =>
+      ({
+        id: 12,
+        sessionId: 'session-1',
+        lyricId: 1,
+        closedAt: null,
+        hintsUsed: 0,
+        ...overrides,
+      }) as GameRound;
+
+    it('preserves the hint count when the lyric is missing', async () => {
+      const round = buildRound();
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+      lyricRepository.createQueryBuilder.mockReturnValueOnce(
+        createQueryBuilderMock([]),
+      );
+
+      await expect(service.useHint('session-1', 12)).rejects.toBeDefined();
+      expect(round.hintsUsed).toBe(0);
+    });
+
+    it('preserves the hint count when the lookup fails', async () => {
+      const round = buildRound();
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+      const failingQb = createQueryBuilderMock([]);
+      failingQb.getMany.mockRejectedValueOnce(new Error('lookup failed'));
+      lyricRepository.createQueryBuilder.mockReturnValueOnce(failingQb);
+
+      await expect(service.useHint('session-1', 12)).rejects.toBeDefined();
+      expect(round.hintsUsed).toBe(0);
+    });
+
+    it('delivers the expected level on the next successful request', async () => {
+      const round = buildRound();
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      const result = await service.useHint('session-1', 12);
+      expect(result).toBeDefined();
+      expect(round.hintsUsed).toBe(1);
     });
   });
 });

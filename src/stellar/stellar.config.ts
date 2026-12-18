@@ -44,6 +44,16 @@ export interface StellarConfig {
    */
   readonly tokenContractId: string;
   /**
+   * Whether `tokenContractId` is the Stellar Asset Contract wrapping a classic
+   * asset rather than a native Soroban token contract.
+   *
+   * Detected at boot from the token contract itself. It matters because the
+   * two kinds of contract expose different entry points: a SAC has no
+   * `decimals`/`name`/`symbol` metadata to read the same way, and its
+   * trustline requirements are those of the underlying classic asset.
+   */
+  readonly tokenIsSacWrapped: boolean;
+  /**
    * Public key of the account that resolves wagers. The escrow contract only
    * accepts `resolve`/`refund` from this address.
    */
@@ -52,6 +62,15 @@ export interface StellarConfig {
   readonly webAuthDomain: string;
   /** Whether the network is a test network (enables friendbot funding). */
   readonly isTestNetwork: boolean;
+  /**
+   * How long a player's unsigned stake transaction stays valid before the
+   * network rejects it, in seconds.
+   *
+   * Separate from the timeout every other invocation uses: a stake is the one
+   * transaction a player, not the backend, has to sign, so it is the one whose
+   * window needs to be configurable per deployment (`STELLAR_STAKE_TX_TIMEOUT_SECONDS`).
+   */
+  readonly stakeTxTimeoutSeconds: number;
 }
 
 const NETWORK_PASSPHRASES: Record<string, string> = {
@@ -140,11 +159,16 @@ export function loadStellarConfig(configService: ConfigService): StellarConfig {
       configService.get<string>('STELLAR_ESCROW_CONTRACT_ID') ?? '',
     tokenContractId:
       configService.get<string>('STELLAR_TOKEN_CONTRACT_ID') ?? '',
+    tokenIsSacWrapped: resolveTokenIsSacWrapped(configService),
     resolverPublicKey: resolveResolverPublicKey(configService),
     webAuthDomain:
       configService.get<string>('STELLAR_WEB_AUTH_DOMAIN') ?? 'localhost',
     isTestNetwork: network !== 'public',
+    stakeTxTimeoutSeconds:
+      configService.get<number>('STELLAR_STAKE_TX_TIMEOUT_SECONDS') ?? 180,
   };
+
+  assertNoSecretReuse(configService);
 
   if (config.settlementMode === 'stellar') {
     assertContractId(config.escrowContractId, 'STELLAR_ESCROW_CONTRACT_ID');
@@ -177,6 +201,60 @@ export function loadStellarConfig(configService: ConfigService): StellarConfig {
   }
 
   return config;
+}
+
+/**
+ * Refuses to boot in production when the SEP-10 web-auth signing key and the
+ * wager resolver key are the same secret (issue 26).
+ *
+ * The two keys have different blast radii: the web-auth key only signs
+ * challenges, while the resolver key authorises `resolve`/`refund` on the
+ * escrow contract. Sharing one secret means a leak of the (more widely
+ * distributed) web-auth key also hands over control of player funds.
+ */
+function assertNoSecretReuse(configService: ConfigService): void {
+  if ((configService.get<string>('NODE_ENV') ?? 'development') !== 'production') {
+    return;
+  }
+
+  const webAuthSecret = configService.get<string>('STELLAR_WEB_AUTH_SECRET');
+  const resolverSecret = configService.get<string>('STELLAR_RESOLVER_SECRET');
+
+  if (webAuthSecret && resolverSecret && webAuthSecret === resolverSecret) {
+    throw new Error(
+      'Refusing to start: STELLAR_WEB_AUTH_SECRET must not equal ' +
+        'STELLAR_RESOLVER_SECRET. Use a separate keypair for SEP-10 web ' +
+        'authentication so a leaked web-auth key cannot resolve wagers.',
+    );
+  }
+}
+
+/**
+ * Whether the configured token contract is a Stellar Asset Contract.
+ *
+ * A SAC's contract ID is derived deterministically from the classic asset it
+ * wraps, so the wrapping can be detected without a network call: the operator
+ * either declares it explicitly (`STELLAR_TOKEN_IS_SAC_WRAPPED`) or, when that
+ * is unset, the value defaults to `false` — a native Soroban token contract.
+ * The explicit override exists because the derivation needs the asset code and
+ * issuer, which are not part of the contract ID alone.
+ */
+function resolveTokenIsSacWrapped(configService: ConfigService): boolean {
+  const raw = configService.get<string>('STELLAR_TOKEN_IS_SAC_WRAPPED');
+
+  if (raw === undefined || raw === null || raw === '') {
+    return false;
+  }
+
+  const normalised = raw.toLowerCase();
+
+  if (normalised !== 'true' && normalised !== 'false') {
+    throw new Error(
+      `STELLAR_TOKEN_IS_SAC_WRAPPED must be "true" or "false", got "${raw}"`,
+    );
+  }
+
+  return normalised === 'true';
 }
 
 function resolveResolverPublicKey(configService: ConfigService): string {

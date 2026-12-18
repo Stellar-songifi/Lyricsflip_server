@@ -1,7 +1,9 @@
+import { runtimeEnv } from '../../config/runtime-env';
 import {
   Inject,
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import {
@@ -20,6 +22,15 @@ import {
   TRANSACTION_TIMEOUT_SECONDS,
 } from '../stellar.constants';
 import type { StellarConfig } from '../stellar.config';
+import { Span, SpanStatusCode } from '@opentelemetry/api';
+import { MetricsService } from '../../metrics/metrics.service';
+import { getTracer } from '../../tracing';
+
+/** Reads a non-negative integer from the environment, with a default. */
+function envInt(name: string, fallback: number): number {
+  const parsed = Number.parseInt(runtimeEnv()[name] ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
 
 /** Outcome of submitting a transaction to the network. */
 export interface SubmitResult {
@@ -57,7 +68,10 @@ export class StellarRpcService {
   private readonly logger = new Logger(StellarRpcService.name);
   private readonly server: rpc.Server;
 
-  constructor(@Inject(STELLAR_CONFIG) private readonly config: StellarConfig) {
+  constructor(
+    @Inject(STELLAR_CONFIG) private readonly config: StellarConfig,
+    @Optional() private readonly metricsService?: MetricsService,
+  ) {
     this.server = new rpc.Server(this.config.rpcUrl, {
       allowHttp: this.config.rpcUrl.startsWith('http://'),
     });
@@ -90,25 +104,100 @@ export class StellarRpcService {
     contractId: string,
     method: string,
     args: xdr.ScVal[],
+    timeoutSeconds: number = TRANSACTION_TIMEOUT_SECONDS,
   ): Promise<Transaction> {
-    const source = await this.loadAccount(sourcePublicKey);
-    const contract = new Contract(contractId);
-
-    const transaction = new TransactionBuilder(source, {
-      fee: DEFAULT_MAX_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(contract.call(method, ...args))
-      .setTimeout(TRANSACTION_TIMEOUT_SECONDS)
-      .build();
-
+    const rpcMethod = `buildInvocation:${method}`;
+    const start = Date.now();
     try {
-      return await this.server.prepareTransaction(transaction);
-    } catch (error) {
-      throw new ServiceUnavailableException(
-        `Simulation of ${method} on ${contractId} failed: ${(error as Error).message}`,
+      const source = await this.loadAccount(sourcePublicKey);
+      const contract = new Contract(contractId);
+      const fee = await this.resolveInclusionFee();
+
+      const transaction = new TransactionBuilder(source, {
+        fee,
+        networkPassphrase: this.config.networkPassphrase,
+      })
+        .addOperation(contract.call(method, ...args))
+        .setTimeout(timeoutSeconds)
+        .build();
+
+      let prepared: Transaction;
+      try {
+        prepared = await this.server.prepareTransaction(transaction);
+      } catch (error) {
+        throw new ServiceUnavailableException(
+          `Simulation of ${method} on ${contractId} failed: ${(error as Error).message}`,
+        );
+      }
+      this.metricsService?.rpcCallDuration.observe(
+        { method: rpcMethod, success: 'true' },
+        (Date.now() - start) / 1000,
       );
+      return prepared;
+    } catch (error) {
+      this.metricsService?.rpcCallDuration.observe(
+        { method: rpcMethod, success: 'false' },
+        (Date.now() - start) / 1000,
+      );
+      this.metricsService?.rpcCallErrors.inc({ method: rpcMethod });
+      throw error;
     }
+  }
+
+  /** Fee ceiling in stroops, from `STELLAR_MAX_FEE` (default 0.1 XLM). */
+  get maxFee(): bigint {
+    const raw = runtimeEnv().STELLAR_MAX_FEE;
+    return raw && /^\d+$/.test(raw) && BigInt(raw) > 0n
+      ? BigInt(raw)
+      : BigInt(DEFAULT_MAX_FEE);
+  }
+
+  /**
+   * Inclusion fee per operation: the p90 of recent network fees, capped at
+   * {@link maxFee}. Falls back to the cap if fee stats are unavailable.
+   */
+  async resolveInclusionFee(): Promise<string> {
+    const ceiling = this.maxFee;
+    try {
+      const stats = await this.server.getFeeStats();
+      const observed = BigInt(stats.sorobanInclusionFee.p90);
+      if (observed <= 0n) return ceiling.toString();
+      return (observed < ceiling ? observed : ceiling).toString();
+    } catch {
+      return ceiling.toString();
+    }
+  }
+
+  /**
+   * Wraps a signed transaction in a fee bump with a higher fee, for a resolver
+   * transaction stuck in the queue. The fee is capped at {@link maxFee} per
+   * operation (plus the inner resource fee is already in the inner fee).
+   */
+  async feeBump(
+    inner: Transaction,
+    feeSource: Keypair,
+    newBaseFee: string,
+  ): Promise<SubmitResult> {
+    const capped =
+      BigInt(newBaseFee) > this.maxFee ? this.maxFee : BigInt(newBaseFee);
+    const bump = TransactionBuilder.buildFeeBumpTransaction(
+      feeSource,
+      capped.toString(),
+      inner,
+      this.config.networkPassphrase,
+    );
+    bump.sign(feeSource);
+    this.logger.log(`Fee-bumping ${this.hashHex(inner)} to ${capped} stroops`);
+    const sent = await this.server.sendTransaction(bump);
+    if (sent.status === 'ERROR') {
+      return {
+        hash: sent.hash,
+        confirmed: false,
+        error: `Network rejected the fee bump: ${JSON.stringify(sent.errorResult ?? {})}`,
+      };
+    }
+    // The inner hash is what the wager records, and it is what confirms.
+    return this.waitForConfirmation(this.hashHex(inner));
   }
 
   /**
@@ -121,32 +210,48 @@ export class StellarRpcService {
     method: string,
     args: xdr.ScVal[],
   ): Promise<unknown> {
-    const source = new Account(sourcePublicKey, '0');
-    const contract = new Contract(contractId);
+    const rpcMethod = `readContract:${method}`;
+    const start = Date.now();
+    try {
+      const source = new Account(sourcePublicKey, '0');
+      const contract = new Contract(contractId);
 
-    const transaction = new TransactionBuilder(source, {
-      fee: DEFAULT_MAX_FEE,
-      networkPassphrase: this.config.networkPassphrase,
-    })
-      .addOperation(contract.call(method, ...args))
-      .setTimeout(TRANSACTION_TIMEOUT_SECONDS)
-      .build();
+      const transaction = new TransactionBuilder(source, {
+        fee: DEFAULT_MAX_FEE,
+        networkPassphrase: this.config.networkPassphrase,
+      })
+        .addOperation(contract.call(method, ...args))
+        .setTimeout(TRANSACTION_TIMEOUT_SECONDS)
+        .build();
 
-    const simulation = await this.server.simulateTransaction(transaction);
+      const simulation = await this.server.simulateTransaction(transaction);
 
-    if (rpc.Api.isSimulationError(simulation)) {
-      throw new ServiceUnavailableException(
-        `Read of ${method} on ${contractId} failed: ${simulation.error}`,
+      if (rpc.Api.isSimulationError(simulation)) {
+        throw new ServiceUnavailableException(
+          `Read of ${method} on ${contractId} failed: ${simulation.error}`,
+        );
+      }
+
+      if (!rpc.Api.isSimulationSuccess(simulation) || !simulation.result) {
+        throw new ServiceUnavailableException(
+          `Read of ${method} on ${contractId} returned no value`,
+        );
+      }
+
+      const result = scValToNative(simulation.result.retval);
+      this.metricsService?.rpcCallDuration.observe(
+        { method: rpcMethod, success: 'true' },
+        (Date.now() - start) / 1000,
       );
-    }
-
-    if (!rpc.Api.isSimulationSuccess(simulation) || !simulation.result) {
-      throw new ServiceUnavailableException(
-        `Read of ${method} on ${contractId} returned no value`,
+      return result;
+    } catch (error) {
+      this.metricsService?.rpcCallDuration.observe(
+        { method: rpcMethod, success: 'false' },
+        (Date.now() - start) / 1000,
       );
+      this.metricsService?.rpcCallErrors.inc({ method: rpcMethod });
+      throw error;
     }
-
-    return scValToNative(simulation.result.retval);
   }
 
   /**
@@ -182,145 +287,250 @@ export class StellarRpcService {
     transaction: Transaction,
     signers: Keypair[],
   ): Promise<SubmitResult> {
+    const start = Date.now();
     for (const signer of signers) {
       transaction.sign(signer);
     }
-
-    return this.submit(transaction);
+    const result = await this.submit(transaction);
+    this.metricsService?.rpcCallDuration.observe(
+      { method: 'signAndSubmit', success: result.confirmed ? 'true' : 'false' },
+      (Date.now() - start) / 1000,
+    );
+    if (!result.confirmed) {
+      this.metricsService?.rpcCallErrors.inc({ method: 'signAndSubmit' });
+    }
+    return result;
   }
 
   /** Submits an already-signed transaction and waits for confirmation. */
   async submit(transaction: Transaction): Promise<SubmitResult> {
     const hash = this.hashHex(transaction);
+    const start = Date.now();
+    const span: Span = getTracer('stellar-rpc').startSpan('StellarRpcService.submit', {
+      attributes: { 'transaction.hash': hash, transaction_hash: hash },
+    });
+
+    const maxRetries = envInt('STELLAR_TRY_AGAIN_MAX_ATTEMPTS', 5);
+    const baseDelayMs = envInt('STELLAR_TRY_AGAIN_BASE_DELAY_MS', 500);
 
     let sent: rpc.Api.SendTransactionResponse;
+    let attemptCount = 0;
     try {
-      sent = await this.server.sendTransaction(transaction);
-    } catch (error) {
-      return {
-        hash,
-        confirmed: false,
-        error: `Submission failed: ${(error as Error).message}`,
-      };
-    }
+      for (let attempt = 0; ; attempt++) {
+        attemptCount = attempt + 1;
+        span.setAttribute('attempt_count', attemptCount);
+        try {
+          sent = await this.server.sendTransaction(transaction);
+        } catch (error) {
+          span.recordException(error as Error);
+          span.setStatus({ code: SpanStatusCode.ERROR, message: (error as Error).message });
+          this.metricsService?.rpcCallErrors.inc({ method: 'submit' });
+          return {
+            hash,
+            confirmed: false,
+            error: `Submission failed: ${(error as Error).message}`,
+          };
+        }
 
-    if (sent.status === 'ERROR' || sent.status === 'DUPLICATE') {
-      // DUPLICATE means this exact transaction is already in flight, which for
-      // our idempotent flows is not an error — fall through to polling.
+        // TRY_AGAIN_LATER means the queue is full and the transaction was NOT
+        // accepted, so polling for it is pointless: back off and resubmit.
+        if (sent.status !== 'TRY_AGAIN_LATER') break;
+
+        if (attempt >= maxRetries) {
+          const err = `Network queue still full after ${attempt + 1} submissions (TRY_AGAIN_LATER)`;
+          span.setStatus({ code: SpanStatusCode.ERROR, message: err });
+          this.metricsService?.rpcCallErrors.inc({ method: 'submit' });
+          return {
+            hash,
+            confirmed: false,
+            error: err,
+          };
+        }
+
+        const delay = baseDelayMs * 2 ** attempt;
+        this.logger.warn(
+          `TRY_AGAIN_LATER for ${hash} (attempt ${attempt + 1}), retrying in ${delay}ms`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+
       if (sent.status === 'ERROR') {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: 'ERROR' });
+        this.metricsService?.rpcCallErrors.inc({ method: 'submit' });
         return {
-          hash: sent.hash,
+          hash,
           confirmed: false,
-          error: `Network rejected the transaction: ${JSON.stringify(sent.errorResult ?? {})}`,
+          error: `Network rejected transaction: ${JSON.stringify(sent.errorResult ?? {})}`,
         };
       }
-    }
 
-    return this.waitForConfirmation(sent.hash);
+      const result = await this.waitForConfirmation(hash);
+      span.setAttribute('confirmed', result.confirmed);
+      if (!result.confirmed) {
+        span.setStatus({ code: SpanStatusCode.ERROR, message: result.error ?? 'not confirmed' });
+      }
+      return result;
+    } finally {
+      span.setAttribute('attempt_count', attemptCount);
+      this.metricsService?.rpcCallDuration.observe(
+        { method: 'submit', success: 'true' },
+        (Date.now() - start) / 1000,
+      );
+      span.end();
+    }
   }
 
   /**
-   * Polls until the transaction reaches a terminal state.
-   *
-   * A `NOT_FOUND` result after the poll budget is exhausted is reported as
-   * unconfirmed rather than failed: the transaction may still land, so the
-   * caller must reconcile it later instead of paying out twice.
+   * Polls the network until a submitted transaction is included in a ledger
+   * or the poll budget runs out. Each poll is recorded as an attempt on the
+   * `waitForConfirmation` span.
    */
   async waitForConfirmation(hash: string): Promise<SubmitResult> {
+    const span: Span = getTracer('stellar-rpc').startSpan(
+      'StellarRpcService.waitForConfirmation',
+      { attributes: { 'transaction.hash': hash, transaction_hash: hash } },
+    );
+    const maxPolls = envInt('STELLAR_CONFIRMATION_MAX_POLLS', 15);
+    const intervalMs = envInt('STELLAR_CONFIRMATION_INTERVAL_MS', 1500);
+    let polls = 0;
     try {
-      const result = await this.server.pollTransaction(hash, {
-        attempts: 15,
-        sleepStrategy: rpc.LinearSleepStrategy,
-      });
-
-      if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-        return {
-          hash,
-          confirmed: true,
-          ledger: result.ledger,
-          returnValue: result.returnValue
-            ? scValToNative(result.returnValue)
-            : undefined,
-        };
+      for (let i = 0; i < maxPolls; i++) {
+        polls = i + 1;
+        span.setAttribute('attempt_count', polls);
+        await new Promise((resolve) => setTimeout(resolve, intervalMs));
+        const status = await this.server.getTransaction(hash);
+        if (status.status === 'SUCCESS') {
+          span.setAttribute('ledger', status.ledger);
+          span.setAttribute('confirmed', true);
+          return {
+            hash,
+            confirmed: true,
+            ledger: status.ledger,
+            returnValue: status.returnValue
+              ? scValToNative(status.returnValue)
+              : undefined,
+          };
+        }
+        if (status.status === 'FAILED') {
+          span.setAttribute('confirmed', false);
+          span.setStatus({ code: SpanStatusCode.ERROR, message: 'FAILED' });
+          return {
+            hash,
+            confirmed: false,
+            ledger: status.ledger,
+            error: `Transaction failed on-chain: ${JSON.stringify(status.resultXdr ?? '')}`,
+          };
+        }
       }
-
-      if (result.status === rpc.Api.GetTransactionStatus.FAILED) {
-        return {
-          hash,
-          confirmed: false,
-          ledger: result.ledger,
-          error: `Transaction failed on-chain: ${JSON.stringify(result.resultXdr?.toXDR('base64') ?? '')}`,
-        };
-      }
-
-      this.logger.warn(
-        `Transaction ${hash} was not found after polling; it may still be included. ` +
-          'Leaving it for reconciliation rather than assuming failure.',
-      );
-
+      span.setAttribute('confirmed', false);
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'timed out' });
       return {
         hash,
         confirmed: false,
-        error:
-          'Transaction not yet visible on the network; awaiting reconciliation',
+        error: `Transaction not confirmed after ${maxPolls} polls`,
       };
-    } catch (error) {
-      return {
-        hash,
-        confirmed: false,
-        error: `Could not confirm transaction: ${(error as Error).message}`,
-      };
-    }
-  }
-
-  /** Looks up a previously submitted transaction, for reconciliation sweeps. */
-  async lookupTransaction(hash: string): Promise<SubmitResult> {
-    try {
-      const result = await this.server.getTransaction(hash);
-
-      if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
-        return {
-          hash,
-          confirmed: true,
-          ledger: result.ledger,
-          returnValue: result.returnValue
-            ? scValToNative(result.returnValue)
-            : undefined,
-        };
-      }
-
-      return {
-        hash,
-        confirmed: false,
-        error: `Transaction status: ${result.status}`,
-      };
-    } catch (error) {
-      return {
-        hash,
-        confirmed: false,
-        error: `Lookup failed: ${(error as Error).message}`,
-      };
+    } finally {
+      span.setAttribute('attempt_count', polls);
+      span.end();
     }
   }
 
   /**
-   * Hex transaction hash.
-   *
-   * `Transaction.hash()` returns a `Uint8Array`, which has no radix-aware
-   * `toString`; wrapping it in a Buffer is what produces the hex string every
-   * explorer and RPC endpoint expects.
+   * Looks up a transaction by hash. Returns `null` when the network has no
+   * record of it, which is the normal state for a transaction that has not
+   * been included yet.
    */
-  private hashHex(transaction: Transaction): string {
-    return Buffer.from(transaction.hash()).toString('hex');
+  async lookupTransaction(hash: string): Promise<SubmitResult | null> {
+    const span: Span = getTracer('stellar-rpc').startSpan(
+      'StellarRpcService.lookupTransaction',
+      { attributes: { 'transaction.hash': hash, transaction_hash: hash } },
+    );
+    try {
+      const status = await this.server.getTransaction(hash);
+      if (status.status === 'SUCCESS') {
+        span.setAttribute('confirmed', true);
+        span.setAttribute('ledger', status.ledger);
+        return {
+          hash,
+          confirmed: true,
+          ledger: status.ledger,
+          returnValue: status.returnValue
+            ? scValToNative(status.returnValue)
+            : undefined,
+        };
+      }
+      if (status.status === 'FAILED') {
+        span.setAttribute('confirmed', false);
+        span.setStatus({ code: SpanStatusCode.ERROR, message: 'FAILED' });
+        return {
+          hash,
+          confirmed: false,
+          ledger: status.ledger,
+          error: `Transaction failed on-chain: ${JSON.stringify(status.resultXdr ?? '')}`,
+        };
+      }
+      span.setAttribute('confirmed', false);
+      return null;
+    } catch (error) {
+      span.recordException(error as Error);
+      span.setStatus({
+        code: SpanStatusCode.ERROR,
+        message: (error as Error).message,
+      });
+      this.logger.warn(
+        `Lookup of transaction ${hash} failed: ${(error as Error).message}`,
+      );
+      return null;
+    } finally {
+      span.end();
+    }
   }
 
-  /** Reports whether the RPC endpoint is reachable and healthy. */
+  /**
+   * Reports whether the RPC endpoint is reachable and serving the expected
+   * network. Used by the readiness probe and `GET /stellar/health`.
+   */
   async isHealthy(): Promise<boolean> {
     try {
       const health = await this.server.getHealth();
       return health.status === 'healthy';
-    } catch {
+    } catch (error) {
+      this.logger.warn(
+        `Stellar RPC health check failed: ${(error as Error).message}`,
+      );
       return false;
     }
+  }
+
+  /**
+   * Fee actually charged for a confirmed transaction, in stroops, read from
+   * the ledger meta. Returns `null` when the fee cannot be determined.
+   */
+  async feeCharged(hash: string): Promise<bigint | null> {
+    try {
+      const status = await this.server.getTransaction(hash);
+      if (status.status !== 'SUCCESS') return null;
+      const meta = status.resultMetaXdr;
+      if (!meta) return null;
+      const feeCharged = (meta as { feeCharged?: () => bigint | number | string })
+        .feeCharged;
+      if (typeof feeCharged !== 'function') return null;
+      return BigInt(feeCharged.call(meta));
+    } catch (error) {
+      this.logger.warn(
+        `Could not read fee charged for ${hash}: ${(error as Error).message}`,
+      );
+      return null;
+    }
+  }
+
+  /** Promise-based delay, used for backoff between RPC attempts. */
+  sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /** Hex-encoded transaction hash. */
+  private hashHex(transaction: Transaction): string {
+    return Buffer.from(transaction.hash()).toString('hex');
   }
 }

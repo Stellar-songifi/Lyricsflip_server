@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { ConfigService } from '@nestjs/config';
 import { NotFoundException, BadRequestException } from '@nestjs/common';
 import { WagerService, CreateWagerDto } from './wager.service';
 import { Wager, WagerStatus } from '../entities/wager.entity';
@@ -10,6 +11,7 @@ import {
   TokenTransactionResult,
 } from '../interfaces/token.interface';
 import { toStroops } from '../../stellar/amount.util';
+import { InFlightSettlementTracker } from './in-flight-settlement.tracker';
 
 const SESSION_ID = 'session-123';
 const STAKE = toStroops('10');
@@ -65,6 +67,8 @@ describe('WagerService', () => {
       escrowTxHash: null,
       playerAStakeTxHash: null,
       playerBStakeTxHash: null,
+      playerALatestStakeHash: null,
+      playerBLatestStakeHash: null,
       settlementTxHash: null,
       settlementLedger: null,
       winner: null,
@@ -103,9 +107,14 @@ describe('WagerService', () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         WagerService,
+        InFlightSettlementTracker,
         { provide: getRepositoryToken(Wager), useValue: mockWagerRepository },
         { provide: getRepositoryToken(User), useValue: mockUserRepository },
         { provide: TOKEN_SERVICE, useValue: mockTokenService },
+        {
+          provide: ConfigService,
+          useValue: { get: jest.fn().mockReturnValue(undefined) },
+        },
       ],
     }).compile();
 
@@ -123,6 +132,19 @@ describe('WagerService', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+    mockWagerRepository.findOne.mockReset();
+    mockWagerRepository.save.mockReset();
+    mockWagerRepository.create.mockReset();
+    mockWagerRepository.createQueryBuilder.mockReset();
+    mockUserRepository.findOne.mockReset();
+    mockTokenService.openEscrow.mockReset();
+    mockTokenService.stakeTokens.mockReset();
+    mockTokenService.confirmStake.mockReset();
+    mockTokenService.releaseToWinner.mockReset();
+    mockTokenService.refundEscrow.mockReset();
+    mockTokenService.getUserBalance.mockReset();
+    mockTokenService.hasSufficientTokens.mockReset();
+    mockTokenService.reconcile.mockReset();
   });
 
   describe('createWager', () => {
@@ -144,24 +166,41 @@ describe('WagerService', () => {
       mockWagerRepository.findOne.mockResolvedValue(null);
     };
 
-    it('opens the escrow, stakes both players and marks the wager staked', async () => {
+    it('opens the escrow and stakes only player one', async () => {
       happyPreconditions();
       mockTokenService.openEscrow.mockResolvedValue(
         confirmed({ txHash: 'mock:escrow' }),
       );
-      mockTokenService.stakeTokens
-        .mockResolvedValueOnce(confirmed({ txHash: 'mock:stakeA' }))
-        .mockResolvedValueOnce(confirmed({ txHash: 'mock:stakeB' }));
+      mockTokenService.stakeTokens.mockResolvedValue(
+        confirmed({ txHash: 'mock:stakeA' }),
+      );
 
       const result = await service.createWager(createWagerDto);
 
       expect(result.success).toBe(true);
-      expect(result.wager?.status).toBe(WagerStatus.STAKED);
+      expect(result.wager?.status).toBe(WagerStatus.AWAITING_STAKES);
       expect(result.wager?.escrowTxHash).toBe('mock:escrow');
       expect(result.wager?.playerAStakeTxHash).toBe('mock:stakeA');
-      expect(result.wager?.playerBStakeTxHash).toBe('mock:stakeB');
-      expect(result.message).toContain('Wager on!');
-      expect(result.message).toContain('20.0 LYRIC');
+      expect(result.wager?.playerBStakeTxHash).toBeNull();
+      expect(result.message).toContain('Waiting for your opponent to accept');
+    });
+
+    it('moves no funds for player two before they accept', async () => {
+      happyPreconditions();
+      mockTokenService.openEscrow.mockResolvedValue(confirmed());
+      mockTokenService.stakeTokens.mockResolvedValue(confirmed());
+
+      await service.createWager(createWagerDto);
+
+      expect(mockTokenService.stakeTokens).toHaveBeenCalledTimes(1);
+      expect(mockTokenService.stakeTokens).toHaveBeenCalledWith(
+        mockPlayerA.id,
+        expect.anything(),
+      );
+      expect(mockTokenService.stakeTokens).not.toHaveBeenCalledWith(
+        mockPlayerB.id,
+        expect.anything(),
+      );
     });
 
     it('records the settlement mode of the backend that handled it', async () => {
@@ -295,19 +334,19 @@ describe('WagerService', () => {
       expect(lastSaved.status).toBe(WagerStatus.FAILED);
     });
 
-    it('refunds the pot when only one stake lands', async () => {
+    it("refunds the pot when player one's stake fails", async () => {
       happyPreconditions();
       mockTokenService.openEscrow.mockResolvedValue(confirmed());
-      mockTokenService.stakeTokens
-        .mockResolvedValueOnce(confirmed({ txHash: 'mock:stakeA' }))
-        .mockResolvedValueOnce(failed('player B is broke'));
+      mockTokenService.stakeTokens.mockResolvedValueOnce(
+        failed('player A is broke'),
+      );
       mockTokenService.refundEscrow.mockResolvedValue(confirmed());
 
       const result = await service.createWager(createWagerDto);
 
       expect(result.success).toBe(false);
       expect(mockTokenService.refundEscrow).toHaveBeenCalledTimes(1);
-      expect(result.message).toContain('player B is broke');
+      expect(result.message).toContain('player A is broke');
       expect(result.message).toContain('has been refunded');
       expect(result.wager?.status).toBe(WagerStatus.FAILED);
     });
@@ -315,9 +354,9 @@ describe('WagerService', () => {
     it('flags a failed refund as needing an operator', async () => {
       happyPreconditions();
       mockTokenService.openEscrow.mockResolvedValue(confirmed());
-      mockTokenService.stakeTokens
-        .mockResolvedValueOnce(confirmed())
-        .mockResolvedValueOnce(failed('stake rejected'));
+      mockTokenService.stakeTokens.mockResolvedValueOnce(
+        failed('stake rejected'),
+      );
       mockTokenService.refundEscrow.mockResolvedValue(failed('rpc timeout'));
 
       const result = await service.createWager(createWagerDto);
@@ -326,13 +365,14 @@ describe('WagerService', () => {
       expect(result.message).toContain('Needs operator attention');
     });
 
-    it('returns unsigned transactions when the wallet must sign', async () => {
+    it("returns only player one's unsigned transaction when the wallet must sign", async () => {
       happyPreconditions();
       const unsignedTransaction = { xdr: 'AAA', network: 'testnet' } as any;
       mockTokenService.openEscrow.mockResolvedValue(confirmed());
       mockTokenService.stakeTokens.mockResolvedValue({
-        success: true,
+        success: false,
         status: SettlementStatus.PENDING_SIGNATURE,
+        txHash: 'unsigned-hash',
         unsignedTransaction,
       });
 
@@ -340,12 +380,89 @@ describe('WagerService', () => {
 
       expect(result.success).toBe(true);
       expect(result.wager?.status).toBe(WagerStatus.AWAITING_STAKES);
-      expect(result.pendingSignatures).toHaveLength(2);
-      expect(result.pendingSignatures?.[0]).toEqual({
-        userId: mockPlayerA.id,
-        transaction: unsignedTransaction,
+      expect(result.pendingSignatures).toEqual([
+        { userId: mockPlayerA.id, transaction: unsignedTransaction },
+      ]);
+      // Not recorded until the signed transaction is confirmed.
+      expect(result.wager?.playerAStakeTxHash).toBeNull();
+      expect(mockTokenService.stakeTokens).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('acceptWager', () => {
+    const awaiting = (overrides: Partial<Wager> = {}) =>
+      wagerRow({
+        status: WagerStatus.AWAITING_STAKES,
+        playerAStakeTxHash: 'mock:stakeA',
+        ...overrides,
       });
-      expect(result.message).toContain('Waiting for players to sign');
+
+    it('stakes player two and marks the wager staked', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(awaiting());
+      mockTokenService.stakeTokens.mockResolvedValue(
+        confirmed({ txHash: 'mock:stakeB' }),
+      );
+
+      const result = await service.acceptWager(SESSION_ID, mockPlayerB.id);
+
+      expect(mockTokenService.stakeTokens).toHaveBeenCalledWith(
+        mockPlayerB.id,
+        expect.objectContaining({ sessionId: SESSION_ID }),
+      );
+      expect(result.success).toBe(true);
+      expect(result.wager?.playerBStakeTxHash).toBe('mock:stakeB');
+      expect(result.wager?.status).toBe(WagerStatus.STAKED);
+    });
+
+    it('stays awaiting stakes while player one has not signed', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(
+        awaiting({ playerAStakeTxHash: null }),
+      );
+      mockTokenService.stakeTokens.mockResolvedValue(
+        confirmed({ txHash: 'mock:stakeB' }),
+      );
+
+      const result = await service.acceptWager(SESSION_ID, mockPlayerB.id);
+
+      expect(result.wager?.status).toBe(WagerStatus.AWAITING_STAKES);
+    });
+
+    it("returns player two's unsigned transaction when their wallet must sign", async () => {
+      const unsignedTransaction = { xdr: 'BBB', network: 'testnet' } as any;
+      mockWagerRepository.findOne.mockResolvedValue(awaiting());
+      mockTokenService.stakeTokens.mockResolvedValue({
+        success: false,
+        status: SettlementStatus.PENDING_SIGNATURE,
+        unsignedTransaction,
+      });
+
+      const result = await service.acceptWager(SESSION_ID, mockPlayerB.id);
+
+      expect(result.success).toBe(true);
+      expect(result.pendingSignatures).toEqual([
+        { userId: mockPlayerB.id, transaction: unsignedTransaction },
+      ]);
+      expect(result.wager?.playerBStakeTxHash).toBeNull();
+    });
+
+    it('refuses anyone but the invited player', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(awaiting());
+
+      await expect(
+        service.acceptWager(SESSION_ID, mockPlayerA.id),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockTokenService.stakeTokens).not.toHaveBeenCalled();
+    });
+
+    it('refuses to stake player two twice', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(
+        awaiting({ playerBStakeTxHash: 'mock:stakeB' }),
+      );
+
+      const result = await service.acceptWager(SESSION_ID, mockPlayerB.id);
+
+      expect(result.success).toBe(false);
+      expect(mockTokenService.stakeTokens).not.toHaveBeenCalled();
     });
   });
 
@@ -367,6 +484,13 @@ describe('WagerService', () => {
       expect(result.success).toBe(true);
       expect(result.wager?.status).toBe(WagerStatus.AWAITING_STAKES);
       expect(result.message).toContain('Waiting for your opponent');
+      // The backend checks the envelope is this player's stake, so it needs
+      // to know whose it is.
+      expect(mockTokenService.confirmStake).toHaveBeenCalledWith(
+        mockPlayerA.id,
+        'signed-xdr',
+        expect.objectContaining({ sessionId: SESSION_ID }),
+      );
     });
 
     it('moves the wager to staked once both stakes are confirmed', async () => {
@@ -415,6 +539,94 @@ describe('WagerService', () => {
       await expect(
         service.confirmStake(SESSION_ID, 'outsider-id', 'signed-xdr'),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('refuses a signature over a stake transaction that has been superseded', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(
+        wagerRow({
+          status: WagerStatus.AWAITING_STAKES,
+          playerALatestStakeHash: 'hash-fresh',
+        }),
+      );
+      // The wallet signed and submitted the *original* (now stale) transaction.
+      mockTokenService.confirmStake.mockResolvedValue(
+        confirmed({ txHash: 'hash-stale' }),
+      );
+
+      const result = await service.confirmStake(
+        SESSION_ID,
+        mockPlayerA.id,
+        'signed-stale-xdr',
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('expired');
+      expect(mockWagerRepository.save).not.toHaveBeenCalledWith(
+        expect.objectContaining({ playerAStakeTxHash: 'hash-stale' }),
+      );
+    });
+  });
+
+  describe('requestFreshStakeTransaction', () => {
+    it('rebuilds the transaction and records its hash as the latest one', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(
+        wagerRow({ status: WagerStatus.AWAITING_STAKES }),
+      );
+      mockTokenService.stakeTokens.mockResolvedValue({
+        success: false,
+        status: SettlementStatus.PENDING_SIGNATURE,
+        txHash: 'hash-new',
+        unsignedTransaction: {
+          xdr: 'AAAA...',
+          networkPassphrase: 'Test SDF Network ; September 2015',
+          hash: 'hash-new',
+        },
+        message: 'Sign this transaction in your wallet',
+      });
+
+      const result = await service.requestFreshStakeTransaction(
+        SESSION_ID,
+        mockPlayerA.id,
+      );
+
+      expect(result.success).toBe(true);
+      expect(result.wager?.playerALatestStakeHash).toBe('hash-new');
+      expect(result.pendingSignatures?.[0]).toMatchObject({
+        userId: mockPlayerA.id,
+        transaction: { hash: 'hash-new' },
+      });
+    });
+
+    it('refuses to rebuild once the player has already staked', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(
+        wagerRow({
+          status: WagerStatus.AWAITING_STAKES,
+          playerAStakeTxHash: 'mock:stakeA',
+        }),
+      );
+
+      const result = await service.requestFreshStakeTransaction(
+        SESSION_ID,
+        mockPlayerA.id,
+      );
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('already staked');
+      expect(mockTokenService.stakeTokens).not.toHaveBeenCalled();
+    });
+
+    it('refuses to rebuild once the wager is no longer awaiting stakes', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(
+        wagerRow({ status: WagerStatus.STAKED }),
+      );
+
+      const result = await service.requestFreshStakeTransaction(
+        SESSION_ID,
+        mockPlayerA.id,
+      );
+
+      expect(result.success).toBe(false);
+      expect(mockTokenService.stakeTokens).not.toHaveBeenCalled();
     });
   });
 
@@ -697,14 +909,18 @@ describe('WagerService', () => {
         leftJoinAndSelect: jest.fn().mockReturnThis(),
         where: jest.fn().mockReturnThis(),
         orderBy: jest.fn().mockReturnThis(),
-        limit: jest.fn().mockReturnThis(),
+        take: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
         getMany: jest.fn().mockResolvedValue([row]),
       };
       mockWagerRepository.createQueryBuilder.mockReturnValue(mockQueryBuilder);
 
-      const result = await service.getUserWagers(mockPlayerA.id, 10);
+      const result = await service.getUserWagers(mockPlayerA.id, 10, 20);
 
       expect(result).toEqual([row]);
+      // take/skip page by wager; .limit() would count joined rows
+      expect(mockQueryBuilder.take).toHaveBeenCalledWith(10);
+      expect(mockQueryBuilder.skip).toHaveBeenCalledWith(20);
       expect(mockQueryBuilder.where).toHaveBeenCalledWith(
         'wager.playerAId = :userId OR wager.playerBId = :userId',
         { userId: mockPlayerA.id },
@@ -719,6 +935,141 @@ describe('WagerService', () => {
       await expect(service.getUserWagers(mockPlayerA.id, 10)).resolves.toEqual(
         [],
       );
+    });
+  });
+
+  describe('settle', () => {
+    it('releases the pot to the winner', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(wagerRow());
+      mockTokenService.releaseToWinner.mockResolvedValue(
+        confirmed({ ledger: 7 }),
+      );
+
+      const result = await service.settle(SESSION_ID, mockPlayerB.id);
+
+      expect(result.success).toBe(true);
+      expect(result.wager?.status).toBe(WagerStatus.WON);
+      expect(result.wager?.winnerId).toBe(mockPlayerB.id);
+    });
+
+    it('refunds both players when there is no winner', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(wagerRow());
+      mockTokenService.refundEscrow.mockResolvedValue(confirmed());
+
+      const result = await service.settle(SESSION_ID, null as any);
+
+      expect(result.success).toBe(true);
+      expect(result.wager?.status).toBe(WagerStatus.REFUNDED);
+    });
+  });
+
+  describe('markFailed', () => {
+    it('marks the wager failed with the given reason', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(wagerRow());
+
+      const result = await service.markFailed(SESSION_ID, 'operator abort');
+
+      expect(result.success).toBe(false);
+      expect(result.wager?.status).toBe(WagerStatus.FAILED);
+      expect(result.message).toContain('operator abort');
+    });
+
+    it('fails when the wager is not found', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(null);
+
+      const result = await service.markFailed(SESSION_ID, 'reason');
+
+      expect(result.success).toBe(false);
+      expect(result.message).toContain('Wager for session');
+    });
+  });
+
+  describe('requireUser', () => {
+    it('returns the user when found', async () => {
+      mockUserRepository.findOne.mockResolvedValue(mockPlayerA);
+
+      await expect(service.requireUser(mockPlayerA.id)).resolves.toBe(
+        mockPlayerA,
+      );
+    });
+
+    it('throws when the user does not exist', async () => {
+      mockUserRepository.findOne.mockResolvedValue(null);
+
+      await expect(service.requireUser('missing')).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+  });
+
+  describe('requireWager', () => {
+    it('returns the wager when found', async () => {
+      const row = wagerRow();
+      mockWagerRepository.findOne.mockResolvedValue(row);
+
+      await expect(service.requireWager(SESSION_ID)).resolves.toBe(row);
+    });
+
+    it('throws when the wager does not exist', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(null);
+
+      await expect(service.requireWager(SESSION_ID)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+  });
+
+  describe('contextFor', () => {
+    it('builds the provider context for player A', async () => {
+      const row = wagerRow();
+      mockWagerRepository.findOne.mockResolvedValue(row);
+
+      const context = await service.contextFor(SESSION_ID, mockPlayerA.id);
+
+      expect(context).toEqual(
+        expect.objectContaining({
+          sessionId: SESSION_ID,
+          playerId: mockPlayerA.id,
+        }),
+      );
+      expect(mockWagerRepository.findOne).toHaveBeenCalledWith({
+        where: { sessionId: SESSION_ID },
+        relations: ['playerA', 'playerB', 'winner'],
+      });
+    });
+
+    it('builds the provider context for player B', async () => {
+      const row = wagerRow();
+      mockWagerRepository.findOne.mockResolvedValue(row);
+
+      const context = await service.contextFor(SESSION_ID, mockPlayerB.id);
+
+      expect(context).toEqual(
+        expect.objectContaining({
+          sessionId: SESSION_ID,
+          playerId: mockPlayerB.id,
+        }),
+      );
+    });
+
+    it('passes the session and player identifiers to the token provider', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(wagerRow());
+      mockTokenService.stakeTokens.mockResolvedValue(confirmed());
+
+      await service.acceptWager(SESSION_ID, mockPlayerB.id);
+
+      expect(mockTokenService.stakeTokens).toHaveBeenCalledWith(
+        mockPlayerB.id,
+        expect.objectContaining({ sessionId: SESSION_ID }),
+      );
+    });
+
+    it('throws when the wager does not exist', async () => {
+      mockWagerRepository.findOne.mockResolvedValue(null);
+
+      await expect(
+        service.contextFor(SESSION_ID, mockPlayerA.id),
+      ).rejects.toThrow(NotFoundException);
     });
   });
 });

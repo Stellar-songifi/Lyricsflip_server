@@ -3,9 +3,11 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, EntityManager } from 'typeorm';
 import { randomBytes } from 'crypto';
 import { User } from '../../users/entities/user.entity';
+import { Wager, WagerStatus } from '../entities/wager.entity';
 import {
   EscrowContext,
   ITokenService,
+  ReconcileResult,
   SettlementStatus,
   TokenTransactionResult,
 } from '../interfaces/token.interface';
@@ -16,7 +18,6 @@ import {
   isAtLeast,
   multiplyStroops,
   subtractStroops,
-  toBigInt,
 } from '../../stellar/amount.util';
 import type { SettlementMode } from '../../stellar/stellar.config';
 
@@ -31,6 +32,16 @@ import type { SettlementMode } from '../../stellar/stellar.config';
  *
  * Amounts are stroops (1e-7 of a LYRIC), matching the on-chain backend exactly,
  * so switching modes never changes what a wager is worth.
+ *
+ * Pot state is derived from the persisted `wagers` row (`status`,
+ * `playerAStakeTxHash` and `playerBStakeTxHash`) rather than an in-process map,
+ * so a pot survives restarts and is shared across instances. Pot mutations
+ * happen inside the same transaction as the balance changes, using the existing
+ * row lock pattern.
+ *
+ * `WagerService.createWager` persists the `PENDING` wager row *before* calling
+ * {@link openEscrow}, so opening escrow adopts that row and moves it to
+ * `AWAITING_STAKES` rather than inserting a second one.
  */
 @Injectable()
 export class MockTokenService implements ITokenService {
@@ -38,59 +49,70 @@ export class MockTokenService implements ITokenService {
 
   private readonly logger = new Logger(MockTokenService.name);
 
-  /**
-   * Pots held by this backend, keyed by session ID.
-   *
-   * Deliberately in-process: the mock backend is for development and tests, and
-   * persisting a fake ledger would invite it into environments that should be
-   * using the real contract.
-   */
-  private readonly pots = new Map<
-    string,
-    { stake: Stroops; fundedA: boolean; fundedB: boolean; settled: boolean }
-  >();
-
   constructor(
     @InjectRepository(User)
     private readonly userRepository: Repository<User>,
+    @InjectRepository(Wager)
+    private readonly wagerRepository: Repository<Wager>,
   ) {}
 
   async openEscrow(context: EscrowContext): Promise<TokenTransactionResult> {
-    if (this.pots.has(context.sessionId)) {
+    try {
+      await this.userRepository.manager.transaction(
+        async (manager: EntityManager) => {
+          const wager = await this.lockWager(manager, context.sessionId);
+
+          if (!wager) {
+            throw new NoPotError(context.sessionId);
+          }
+
+          if (wager.status === WagerStatus.SETTLED) {
+            throw new PotSettledError();
+          }
+
+          if (wager.status === WagerStatus.AWAITING_STAKES) {
+            // Already opened (idempotent retry) — nothing to do.
+            return;
+          }
+
+          if (wager.status !== WagerStatus.PENDING) {
+            throw new InvalidPotStateError(wager.status);
+          }
+
+          wager.status = WagerStatus.AWAITING_STAKES;
+          await manager.save(wager);
+        },
+      );
+
+      return {
+        success: true,
+        status: SettlementStatus.CONFIRMED,
+        txHash: this.fakeTxHash(),
+        message: `Escrow opened for ${fromStroops(context.stake)} LYRIC per player`,
+      };
+    } catch (error) {
+      if (
+        error instanceof NoPotError ||
+        error instanceof PotSettledError ||
+        error instanceof InvalidPotStateError
+      ) {
+        return this.failure(error.message);
+      }
+
+      this.logger.error(
+        `Error opening escrow for session ${context.sessionId}`,
+        (error as Error).stack,
+      );
       return this.failure(
-        `A pot already exists for session ${context.sessionId}`,
+        `Failed to open escrow: ${(error as Error).message}`,
       );
     }
-
-    this.pots.set(context.sessionId, {
-      stake: context.stake,
-      fundedA: false,
-      fundedB: false,
-      settled: false,
-    });
-
-    return {
-      success: true,
-      status: SettlementStatus.CONFIRMED,
-      txHash: this.fakeTxHash(),
-      message: `Escrow opened for ${fromStroops(context.stake)} LYRIC per player`,
-    };
   }
 
   async stakeTokens(
     userId: string,
     context: EscrowContext,
   ): Promise<TokenTransactionResult> {
-    const pot = this.pots.get(context.sessionId);
-
-    if (!pot) {
-      return this.failure(`No pot open for session ${context.sessionId}`);
-    }
-
-    if (pot.settled) {
-      return this.failure('This pot has already been settled');
-    }
-
     const isPlayerA = userId === context.playerAId;
     const isPlayerB = userId === context.playerBId;
 
@@ -98,13 +120,30 @@ export class MockTokenService implements ITokenService {
       return this.failure('User is not a player in this wager');
     }
 
-    if ((isPlayerA && pot.fundedA) || (isPlayerB && pot.fundedB)) {
-      return this.failure('This player has already staked');
-    }
-
     try {
       const newBalance = await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
+          const wager = await this.lockWager(manager, context.sessionId);
+
+          if (!wager) {
+            throw new NoPotError(context.sessionId);
+          }
+
+          if (wager.status === WagerStatus.SETTLED) {
+            throw new PotSettledError();
+          }
+
+          if (wager.status !== WagerStatus.AWAITING_STAKES) {
+            throw new InvalidPotStateError(wager.status);
+          }
+
+          if (
+            (isPlayerA && wager.playerAStakeTxHash) ||
+            (isPlayerB && wager.playerBStakeTxHash)
+          ) {
+            throw new AlreadyStakedError();
+          }
+
           const user = await this.lockUser(manager, userId);
 
           if (!isAtLeast(user.mockBalance, context.stake)) {
@@ -114,15 +153,17 @@ export class MockTokenService implements ITokenService {
           user.mockBalance = subtractStroops(user.mockBalance, context.stake);
           await manager.save(user);
 
+          const stakeHash = this.fakeTxHash();
+          if (isPlayerA) {
+            wager.playerAStakeTxHash = stakeHash;
+          } else {
+            wager.playerBStakeTxHash = stakeHash;
+          }
+          await manager.save(wager);
+
           return user.mockBalance;
         },
       );
-
-      if (isPlayerA) {
-        pot.fundedA = true;
-      } else {
-        pot.fundedB = true;
-      }
 
       this.logger.debug(
         `Staked ${fromStroops(context.stake)} LYRIC for ${userId}; balance now ${fromStroops(newBalance)}`,
@@ -136,7 +177,13 @@ export class MockTokenService implements ITokenService {
         message: `Staked ${fromStroops(context.stake)} LYRIC`,
       };
     } catch (error) {
-      if (error instanceof InsufficientBalanceError) {
+      if (
+        error instanceof InsufficientBalanceError ||
+        error instanceof NoPotError ||
+        error instanceof PotSettledError ||
+        error instanceof AlreadyStakedError ||
+        error instanceof InvalidPotStateError
+      ) {
         return this.failure(error.message);
       }
 
@@ -162,22 +209,6 @@ export class MockTokenService implements ITokenService {
     winnerId: string,
     context: EscrowContext,
   ): Promise<TokenTransactionResult> {
-    const pot = this.pots.get(context.sessionId);
-
-    if (!pot) {
-      return this.failure(`No pot open for session ${context.sessionId}`);
-    }
-
-    if (pot.settled) {
-      return this.failure('This pot has already been settled');
-    }
-
-    if (!pot.fundedA || !pot.fundedB) {
-      return this.failure(
-        'Both players must stake before the pot can be released',
-      );
-    }
-
     if (winnerId !== context.playerAId && winnerId !== context.playerBId) {
       return this.failure('The winner must be one of the wagering players');
     }
@@ -187,14 +218,30 @@ export class MockTokenService implements ITokenService {
     try {
       const newBalance = await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
+          const wager = await this.lockWager(manager, context.sessionId);
+
+          if (!wager) {
+            throw new NoPotError(context.sessionId);
+          }
+
+          if (wager.status === WagerStatus.SETTLED) {
+            throw new PotSettledError();
+          }
+
+          if (!wager.playerAStakeTxHash || !wager.playerBStakeTxHash) {
+            throw new BothMustStakeError();
+          }
+
           const winner = await this.lockUser(manager, winnerId);
           winner.mockBalance = addStroops(winner.mockBalance, payout);
           await manager.save(winner);
+
+          wager.status = WagerStatus.SETTLED;
+          await manager.save(wager);
+
           return winner.mockBalance;
         },
       );
-
-      pot.settled = true;
 
       return {
         success: true,
@@ -204,6 +251,14 @@ export class MockTokenService implements ITokenService {
         message: `You won ${fromStroops(payout)} LYRIC!`,
       };
     } catch (error) {
+      if (
+        error instanceof NoPotError ||
+        error instanceof PotSettledError ||
+        error instanceof BothMustStakeError
+      ) {
+        return this.failure(error.message);
+      }
+
       this.logger.error(
         `Error releasing pot to winner ${winnerId}`,
         (error as Error).stack,
@@ -215,47 +270,139 @@ export class MockTokenService implements ITokenService {
   }
 
   async refundEscrow(context: EscrowContext): Promise<TokenTransactionResult> {
-    const pot = this.pots.get(context.sessionId);
-
-    if (!pot) {
-      return this.failure(`No pot open for session ${context.sessionId}`);
-    }
-
-    if (pot.settled) {
-      return this.failure('This pot has already been settled');
-    }
-
-    const refunds: string[] = [];
-    if (pot.fundedA) refunds.push(context.playerAId);
-    if (pot.fundedB) refunds.push(context.playerBId);
-
     try {
-      await this.userRepository.manager.transaction(
+      const refunded = await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
+          const wager = await this.lockWager(manager, context.sessionId);
+
+          if (!wager) {
+            throw new NoPotError(context.sessionId);
+          }
+
+          if (wager.status === WagerStatus.SETTLED) {
+            throw new PotSettledError();
+          }
+
+          const refunds: string[] = [];
+          if (wager.playerAStakeTxHash) refunds.push(context.playerAId);
+          if (wager.playerBStakeTxHash) refunds.push(context.playerBId);
+
           for (const userId of refunds) {
             const user = await this.lockUser(manager, userId);
             user.mockBalance = addStroops(user.mockBalance, context.stake);
             await manager.save(user);
           }
+
+          wager.playerAStakeTxHash = null;
+          wager.playerBStakeTxHash = null;
+          wager.status = WagerStatus.SETTLED;
+          await manager.save(wager);
+
+          return refunds.length;
         },
       );
-
-      pot.fundedA = false;
-      pot.fundedB = false;
-      pot.settled = true;
 
       return {
         success: true,
         status: SettlementStatus.CONFIRMED,
         txHash: this.fakeTxHash(),
-        message: `Refunded ${fromStroops(context.stake)} LYRIC to ${refunds.length} player(s)`,
+        message: `Refunded ${fromStroops(context.stake)} LYRIC to ${refunded} player(s)`,
       };
     } catch (error) {
+      if (error instanceof NoPotError || error instanceof PotSettledError) {
+        return this.failure(error.message);
+      }
+
       this.logger.error(
         `Error refunding pot for session ${context.sessionId}`,
         (error as Error).stack,
       );
       return this.failure(`Failed to refund: ${(error as Error).message}`);
+    }
+  }
+
+  /**
+   * The mock backend keeps its ledger in Postgres, so there is nothing to
+   * reconcile against an external chain. Report the stored state so callers
+   * (and the admin tooling) can still see what the backend believes.
+   */
+  async reconcile(sessionId: string): Promise<ReconcileResult> {
+    const wager = await this.wagerRepository.findOne({
+      where: { sessionId },
+    });
+
+    if (!wager) {
+      return {
+        success: false,
+        status: SettlementStatus.FAILED,
+        message: `No pot found for session ${sessionId}`,
+      };
+    }
+
+    const playerAStaked = Boolean(wager.playerAStakeTxHash);
+    const playerBStaked = Boolean(wager.playerBStakeTxHash);
+
+    return {
+      success: true,
+      status: SettlementStatus.CONFIRMED,
+      message: `Mock pot ${sessionId} is ${wager.status} (A staked: ${playerAStaked}, B staked: ${playerBStaked})`,
+      onChainState: {
+        sessionId,
+        status: wager.status,
+        playerAStaked,
+        playerBStaked,
+      },
+    };
+  }
+
+  /**
+   * Credit (or set) a user's mock balance. Used by the admin mock-balance
+   * endpoint; the increment is atomic and the user row is locked for the
+   * duration of the transaction.
+   */
+  async grantMockBalance(
+    userId: string,
+    amount: Stroops,
+    mode: 'increment' | 'set' = 'increment',
+  ): Promise<TokenTransactionResult> {
+    try {
+      const newBalance = await this.userRepository.manager.transaction(
+        async (manager: EntityManager) => {
+          const user = await this.lockUser(manager, userId);
+
+          user.mockBalance =
+            mode === 'set'
+              ? amount
+              : addStroops(user.mockBalance, amount);
+
+          await manager.save(user);
+          return user.mockBalance;
+        },
+      );
+
+      this.logger.log(
+        `Granted mock balance to ${userId} (${mode} ${fromStroops(amount)} LYRIC); balance now ${fromStroops(newBalance)}`,
+      );
+
+      return {
+        success: true,
+        status: SettlementStatus.CONFIRMED,
+        txHash: this.fakeTxHash(),
+        newBalance,
+        message: `Mock balance ${mode === 'set' ? 'set to' : 'increased by'} ${fromStroops(amount)} LYRIC`,
+      };
+    } catch (error) {
+      if (error instanceof NotFoundException) {
+        return this.failure(error.message);
+      }
+
+      this.logger.error(
+        `Error granting mock balance to ${userId}`,
+        (error as Error).stack,
+      );
+      return this.failure(
+        `Failed to grant mock balance: ${(error as Error).message}`,
+      );
     }
   }
 
@@ -270,42 +417,24 @@ export class MockTokenService implements ITokenService {
   }
 
   async hasSufficientTokens(userId: string, amount: Stroops): Promise<boolean> {
-    try {
-      return isAtLeast(await this.getUserBalance(userId), amount);
-    } catch (error) {
-      this.logger.error(
-        `Error checking balance for user ${userId}`,
-        (error as Error).stack,
-      );
+    const user = await this.userRepository.findOne({ where: { id: userId } });
+
+    if (!user) {
       return false;
     }
+
+    return isAtLeast(user.mockBalance, amount);
   }
 
-  /**
-   * Nothing to reconcile: this backend's writes are committed in the same
-   * database transaction that records them, so they cannot be left in doubt.
-   */
-  async reconcile(txHash: string): Promise<TokenTransactionResult> {
-    return {
-      success: true,
-      status: SettlementStatus.CONFIRMED,
-      txHash,
-      message: 'Mock settlements are always final',
-    };
-  }
-
-  /**
-   * Loads a user with a row lock so two concurrent wagers cannot each read the
-   * same balance and both decide it is sufficient.
-   */
   private async lockUser(
     manager: EntityManager,
     userId: string,
   ): Promise<User> {
-    const user = await manager.findOne(User, {
-      where: { id: userId },
-      lock: { mode: 'pessimistic_write' },
-    });
+    const user = await manager
+      .createQueryBuilder(User, 'user')
+      .setLock('pessimistic_write')
+      .where('user.id = :userId', { userId })
+      .getOne();
 
     if (!user) {
       throw new NotFoundException(`User with ID ${userId} not found`);
@@ -314,26 +443,64 @@ export class MockTokenService implements ITokenService {
     return user;
   }
 
-  private failure(message: string): TokenTransactionResult {
-    return { success: false, status: SettlementStatus.FAILED, message };
+  private async lockWager(
+    manager: EntityManager,
+    sessionId: string,
+  ): Promise<Wager | null> {
+    return manager
+      .createQueryBuilder(Wager, 'wager')
+      .setLock('pessimistic_write')
+      .where('wager.sessionId = :sessionId', { sessionId })
+      .getOne();
   }
 
-  /**
-   * A stand-in for a Stellar transaction hash so that callers, the database
-   * schema and the API response shape are identical in both modes.
-   */
+  private failure(message: string): TokenTransactionResult {
+    return {
+      success: false,
+      status: SettlementStatus.FAILED,
+      message,
+    };
+  }
+
   private fakeTxHash(): string {
-    return `mock:${randomBytes(32).toString('hex')}`;
+    return `mock_${randomBytes(16).toString('hex')}`;
   }
 }
 
 class InsufficientBalanceError extends Error {
   constructor(balance: Stroops, required: Stroops) {
     super(
-      `Insufficient balance: have ${fromStroops(balance)} LYRIC, need ${fromStroops(required)} LYRIC`,
+      `Insufficient balance: have ${fromStroops(balance)}, need ${fromStroops(required)}`,
     );
-    // Referenced so the numeric values are validated even when only the
-    // formatted message is used.
-    void toBigInt(balance);
+  }
+}
+
+class NoPotError extends Error {
+  constructor(sessionId: string) {
+    super(`No pot open for session ${sessionId}`);
+  }
+}
+
+class PotSettledError extends Error {
+  constructor() {
+    super('This pot has already been settled');
+  }
+}
+
+class AlreadyStakedError extends Error {
+  constructor() {
+    super('This player has already staked');
+  }
+}
+
+class BothMustStakeError extends Error {
+  constructor() {
+    super('Both players must stake before the pot can be released');
+  }
+}
+
+class InvalidPotStateError extends Error {
+  constructor(status: WagerStatus) {
+    super(`Pot is in state ${status} and cannot be used for this operation`);
   }
 }

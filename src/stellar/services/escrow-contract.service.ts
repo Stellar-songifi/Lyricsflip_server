@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Inject,
   Injectable,
   Logger,
@@ -6,7 +7,7 @@ import {
 } from '@nestjs/common';
 import {
   Address,
-  Keypair,
+  Operation,
   Transaction,
   nativeToScVal,
   xdr,
@@ -18,6 +19,7 @@ import {
   SubmitResult,
   UnsignedTransaction,
 } from './stellar-rpc.service';
+import type { TransactionSigner } from './transaction-signer';
 import { Stroops, toBigInt } from '../amount.util';
 
 /** Lifecycle of a pot, mirroring the contract's `PotStatus` enum. */
@@ -36,6 +38,8 @@ export interface OnChainPot {
   fundedA: boolean;
   fundedB: boolean;
   status: PotStatus;
+  /** Ledger after which a player may reclaim their own stake via `claim_refund`. */
+  deadlineLedger: number;
 }
 
 /**
@@ -59,7 +63,7 @@ export class EscrowContractService {
    * backend knows which two players a session belongs to.
    */
   async openPot(
-    resolver: Keypair,
+    resolver: TransactionSigner,
     sessionId: string,
     playerAAddress: string,
     playerBAddress: string,
@@ -81,7 +85,7 @@ export class EscrowContractService {
       `Opening pot for session ${sessionId} with stake ${stake}`,
     );
 
-    return this.rpc.signAndSubmit(transaction, [resolver]);
+    return this.rpc.signAndSubmit(transaction, resolver);
   }
 
   /**
@@ -97,11 +101,16 @@ export class EscrowContractService {
     sessionId: string,
     playerAddress: string,
   ): Promise<Transaction> {
+    // The stake is the one transaction a player, not the backend, has to
+    // sign, so it gets its own — configurable — timeout: a player who takes
+    // longer than the network default to open their wallet should still be
+    // able to request a fresh one rather than being stuck (see buildUnsignedStake).
     return this.rpc.buildInvocation(
       sourcePublicKey,
       this.config.escrowContractId,
       'stake',
       [this.sessionIdToScVal(sessionId), addressToScVal(playerAddress)],
+      this.config.stakeTxTimeoutSeconds,
     );
   }
 
@@ -119,14 +128,82 @@ export class EscrowContractService {
     return this.rpc.toUnsigned(transaction);
   }
 
-  /** Submits a stake transaction a wallet signed and handed back. */
-  async submitSignedStake(signedXdr: string): Promise<SubmitResult> {
-    return this.rpc.submit(this.rpc.fromXdr(signedXdr));
+  /**
+   * Builds the transaction that lets a player reclaim their own stake once the
+   * pot's `deadline_ledger` has passed.
+   *
+   * Like `stake`, the contract requires the *player's* authorisation, so this
+   * returns a prepared transaction rather than submitting one.
+   */
+  async buildClaimRefund(
+    sourcePublicKey: string,
+    sessionId: string,
+    playerAddress: string,
+  ): Promise<Transaction> {
+    return this.rpc.buildInvocation(
+      sourcePublicKey,
+      this.config.escrowContractId,
+      'claim_refund',
+      [this.sessionIdToScVal(sessionId), addressToScVal(playerAddress)],
+      this.config.stakeTxTimeoutSeconds,
+    );
+  }
+
+  /** Builds a `claim_refund` transaction and serialises it for a wallet to sign. */
+  async buildUnsignedClaimRefund(
+    sessionId: string,
+    playerAddress: string,
+  ): Promise<UnsignedTransaction> {
+    const transaction = await this.buildClaimRefund(
+      playerAddress,
+      sessionId,
+      playerAddress,
+    );
+
+    return this.rpc.toUnsigned(transaction);
+  }
+
+  /**
+   * Submits a stake transaction a wallet signed and handed back.
+   *
+   * The envelope comes from the client, so it is checked before it goes
+   * anywhere: it must be exactly one call to `stake(sessionId, playerAddress)`
+   * on the escrow contract. Anything else — a payment, a no-op, another
+   * player's stake — is rejected here and never reaches the network.
+   */
+  async submitSignedStake(
+    signedXdr: string,
+    sessionId: string,
+    playerAddress: string,
+    expectedHash?: string | null,
+  ): Promise<SubmitResult> {
+    let transaction: Transaction;
+    try {
+      transaction = this.rpc.fromXdr(signedXdr);
+    } catch {
+      throw new BadRequestException('Not a valid signed transaction envelope');
+    }
+
+    // Both checks run before anything touches the network: a superseded or
+    // foreign envelope must never be submitted.
+    if (
+      expectedHash &&
+      Buffer.from(transaction.hash()).toString('hex') !== expectedHash
+    ) {
+      throw new BadRequestException(
+        'This stake transaction has expired. Request a new one via ' +
+          'POST /game-sessions/:id/stake/transaction and sign that instead.',
+      );
+    }
+
+    this.assertIsStake(transaction, sessionId, playerAddress);
+
+    return this.rpc.submit(transaction);
   }
 
   /** Releases the pot to the winner. Resolver-signed. */
   async resolve(
-    resolver: Keypair,
+    resolver: TransactionSigner,
     sessionId: string,
     winnerAddress: string,
   ): Promise<SubmitResult> {
@@ -141,11 +218,14 @@ export class EscrowContractService {
       `Resolving pot for session ${sessionId} in favour of ${winnerAddress}`,
     );
 
-    return this.rpc.signAndSubmit(transaction, [resolver]);
+    return this.rpc.signAndSubmit(transaction, resolver);
   }
 
   /** Returns every staked amount to the player who staked it. Resolver-signed. */
-  async refund(resolver: Keypair, sessionId: string): Promise<SubmitResult> {
+  async refund(
+    resolver: TransactionSigner,
+    sessionId: string,
+  ): Promise<SubmitResult> {
     const transaction = await this.rpc.buildInvocation(
       resolver.publicKey(),
       this.config.escrowContractId,
@@ -155,7 +235,7 @@ export class EscrowContractService {
 
     this.logger.debug(`Refunding pot for session ${sessionId}`);
 
-    return this.rpc.signAndSubmit(transaction, [resolver]);
+    return this.rpc.signAndSubmit(transaction, resolver);
   }
 
   /**
@@ -184,6 +264,7 @@ export class EscrowContractService {
         fundedA: Boolean(raw.funded_a),
         fundedB: Boolean(raw.funded_b),
         status: String(raw.status) as PotStatus,
+        deadlineLedger: Number(raw.deadline_ledger ?? 0),
       };
     } catch (error) {
       this.logger.warn(
@@ -206,56 +287,92 @@ export class EscrowContractService {
   }
 
   /**
-   * Encodes a session UUID as the contract's `BytesN<16>` session key.
-   *
-   * A UUID is exactly 16 bytes once the dashes are stripped, so it maps onto
-   * the contract key without hashing or truncation.
+   * Throws unless the transaction is the single escrow `stake` call issued for
+   * this session and player.
    */
-  private sessionIdToScVal(sessionId: string): xdr.ScVal {
-    const hex = sessionId.replace(/-/g, '');
-
-    if (hex.length !== 32 || !/^[0-9a-fA-F]+$/.test(hex)) {
-      throw new Error(
-        `Session ID "${sessionId}" is not a UUID; the escrow contract keys pots by the 16 UUID bytes`,
+  private assertIsStake(
+    transaction: Transaction,
+    sessionId: string,
+    playerAddress: string,
+  ): void {
+    const reject = (reason: string): never => {
+      throw new BadRequestException(
+        `Transaction is not the stake issued for this session: ${reason}`,
       );
+    };
+
+    const operations = transaction.operations ?? [];
+    if (operations.length !== 1) {
+      reject('it must contain exactly one operation');
     }
 
-    return xdr.ScVal.scvBytes(Buffer.from(hex, 'hex'));
+    const [operation] = operations;
+    if (operation.type !== 'invokeHostFunction') {
+      reject('it is not a contract invocation');
+    }
+
+    const func = (operation as Operation.InvokeHostFunction).func;
+    if (func.type !== 'hostFunctionTypeInvokeContract') {
+      return reject('it is not a contract invocation');
+    }
+
+    const invocation = func.invokeContract;
+
+    const contractId = Address.fromScAddress(
+      invocation.contractAddress,
+    ).toString();
+    if (contractId !== this.config.escrowContractId) {
+      reject('it calls the wrong contract');
+    }
+
+    if (invocation.functionName.toString() !== 'stake') {
+      reject('it does not call stake');
+    }
+
+    const [sessionArg, playerArg] = invocation.args;
+    if (!sessionArg || !playerArg) {
+      reject('it is missing arguments');
+    }
+
+    const sessionValue = sessionArg.value();
+    if (sessionValue.switch().name !== 'scvString') {
+      reject('the session id is not a string');
+    }
+    if (sessionValue.str().toString() !== sessionId) {
+      reject('it is for a different session');
+    }
+
+    const playerValue = playerArg.value();
+    if (playerValue.switch().name !== 'scvAddress') {
+      reject('the player is not an address');
+    }
+    if (Address.fromScVal(playerValue).toString() !== playerAddress) {
+      reject('it is for a different player');
+    }
+  }
+
+  private sessionIdToScVal(sessionId: string): xdr.ScVal {
+    return nativeToScVal(sessionId, { type: 'string' });
   }
 }
 
-/** Encodes a Stellar address (G... or C...) as a contract argument. */
 function addressToScVal(address: string): xdr.ScVal {
-  return new Address(address).toScVal();
+  return Address.fromString(address).toScVal();
 }
 
-/** Encodes a stroop amount as the contract's i128 argument. */
 function amountToScVal(amount: Stroops): xdr.ScVal {
   return nativeToScVal(toBigInt(amount), { type: 'i128' });
 }
 
-/**
- * Turns the decoded return value of a `balance` call into stroops.
- *
- * `scValToNative` gives a bigint for the contract's i128, but the call is typed
- * `unknown`, and stringifying an unexpected object would quietly yield
- * "[object Object]" as somebody's balance. Narrowing here means a surprising
- * return type fails immediately, with the value that caused it.
- */
 function decodeBalance(balance: unknown): Stroops {
-  if (balance === null || balance === undefined) {
-    return '0';
+  if (typeof balance === 'bigint') {
+    return balance.toString();
   }
-
-  if (
-    typeof balance === 'bigint' ||
-    typeof balance === 'number' ||
-    typeof balance === 'string'
-  ) {
+  if (typeof balance === 'number') {
     return String(balance);
   }
-
-  throw new ServiceUnavailableException(
-    `Token contract returned an unreadable balance of type ${typeof balance}`,
-  );
+  if (typeof balance === 'string') {
+    return balance;
+  }
+  throw new ServiceUnavailableException('Unexpected token balance response');
 }
