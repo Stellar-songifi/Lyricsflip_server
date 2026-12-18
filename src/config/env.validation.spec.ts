@@ -85,4 +85,50 @@ describe('env validation schema', () => {
     }
     expect(result.value.WS_ALLOW_NO_ORIGIN).toBe(false);
   });
+
+  it('documents DAILY_CHALLENGE_SALT in .env.example', () => {
+    expect(envExample).toContain('DAILY_CHALLENGE_SALT');
+  });
+
+  it('validates local configuration with the documented DAILY_CHALLENGE_SALT default', () => {
+    const result = envValidationSchema.validate({
+      NODE_ENV: 'development',
+      JWT_SECRET: 'test-secret',
+      DATABASE_URL: 'postgres://user:password@localhost:5432/test',
+    }) as Joi.ValidationResult<{ DAILY_CHALLENGE_SALT?: string }>;
+
+    expect(result.error).toBeUndefined();
+    expect(result.value.DAILY_CHALLENGE_SALT).toBeTruthy();
+  });
+
+  describe('production DAILY_CHALLENGE_SALT fixtures', () => {
+    const baseProdEnv = {
+      NODE_ENV: 'production',
+      JWT_SECRET: 'test-secret',
+      DATABASE_URL: 'postgres://user:password@localhost:5432/test',
+    };
+
+    it('rejects a missing DAILY_CHALLENGE_SALT', () => {
+      const result = envValidationSchema.validate(baseProdEnv);
+      expect(result.error).toBeDefined();
+      expect(result.error?.message).toContain('DAILY_CHALLENGE_SALT');
+    });
+
+    it('rejects a short DAILY_CHALLENGE_SALT (under 16 chars)', () => {
+      const result = envValidationSchema.validate({
+        ...baseProdEnv,
+        DAILY_CHALLENGE_SALT: 'short-salt',
+      });
+      expect(result.error).toBeDefined();
+      expect(result.error?.message).toContain('DAILY_CHALLENGE_SALT');
+    });
+
+    it('accepts a valid DAILY_CHALLENGE_SALT', () => {
+      const result = envValidationSchema.validate({
+        ...baseProdEnv,
+        DAILY_CHALLENGE_SALT: 'a-valid-production-salt-value',
+      });
+      expect(result.error).toBeUndefined();
+    });
+  });
 });

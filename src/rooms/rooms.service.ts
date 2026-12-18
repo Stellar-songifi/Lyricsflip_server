@@ -19,6 +19,7 @@ import { GuessType } from '../game/dto/guess.dto';
 import { matchGuess } from '../game/guess-matcher';
 import * as crypto from 'crypto';
 import { JobLockService } from '../common/locking/job-lock.service';
+import { JobLockService } from '../jobs/job-lock.service';
 
 /** Default and hard cap for the number of players allowed in a room. */
 export const DEFAULT_MAX_PLAYERS = 8;
@@ -332,6 +333,58 @@ export class RoomsService {
       });
 
       return manager.save(roomUser);
+    });
+  }
+
+  async leave(
+    roomId: string,
+    userId: string,
+  ): Promise<{ roomId: string; hostId: string | null; isClosed: boolean }> {
+    return this.roomRepository.manager.transaction(async (manager) => {
+      const room = await manager.findOne(Room, {
+        where: { id: roomId },
+        lock: { mode: 'pessimistic_write' },
+      });
+
+      if (!room) {
+        throw new NotFoundException('Room not found');
+      }
+      if (room.status !== RoomStatus.LOBBY) {
+        throw new ConflictException('Only lobby members can leave');
+      }
+
+      const membership = await manager.findOne(RoomUser, {
+        where: { roomId, userId },
+      });
+      if (!membership) {
+        throw new NotFoundException('User has not joined this room');
+      }
+
+      await manager.delete(RoomUser, {
+        roomId,
+        userId,
+      });
+
+      const remaining = await manager.find(RoomUser, {
+        where: { roomId },
+        order: { joinedAt: 'ASC', id: 'ASC' },
+      });
+
+      if (remaining.length === 0) {
+        await manager.update(Room, roomId, {
+          hostId: null,
+          isClosed: true,
+        });
+        return { roomId, hostId: null, isClosed: true };
+      }
+
+      let hostId = room.hostId;
+      if (hostId === userId) {
+        hostId = remaining[0].userId;
+        await manager.update(Room, roomId, { hostId });
+      }
+
+      return { roomId, hostId, isClosed: false };
     });
   }
 

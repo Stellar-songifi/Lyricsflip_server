@@ -9,7 +9,7 @@ import { Lyrics } from '../lyrics/entities/lyrics.entity';
 import { GameRound } from './entities/game-round.entity';
 import { GameSession } from '../game-sessions/entities/game-session.entity';
 import { GameHistory } from '../game-history/entities/game-history.entity';
-import { XpModule } from '../xp/xp.module';
+import { XpModule } from '../xp-level/xp.module';
 import { GameHistoryModule } from '../game-history/game-history.module';
 import { JobsModule } from '../jobs/jobs.module';
 

@@ -125,6 +125,18 @@ describe('matchGuess', () => {
 
     it('rejects a non-matching Arabic guess', () => {
       expect(matchGuess('أكرهك', 'أحبك').isCorrect).toBe(false);
+  describe('aliases', () => {
+    it('scores a title alias the same base points as the canonical title', () => {
+      const canonical = matchGuess('Bohemian Rhapsody', 'Bohemian Rhapsody');
+      const alias = matchGuess('Bo Rhap', 'Bohemian Rhapsody', ['Bo Rhap']);
+      expect(alias.isCorrect).toBe(true);
+      expect(alias.points).toBe(canonical.points);
+    });
+
+    it('does not earn title points for an alias passed for the wrong answer type', () => {
+      const result = matchGuess('Bo Rhap', 'Bohemian Rhapsody', ['Queen']);
+      expect(result.isCorrect).toBe(false);
+      expect(result.points).toBe(0);
     });
   });
 });

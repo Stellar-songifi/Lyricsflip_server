@@ -81,7 +81,6 @@ export function configureApp(app: INestApplication): void {
   // otherwise the configuration is never applied to the running server.
   app.enableCors({
     origin: allowedOrigins(),
-    origin: parseAllowedOrigins(runtimeEnv().FRONTEND_URL),
     credentials: true,
   });
 }
