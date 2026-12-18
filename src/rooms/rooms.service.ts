@@ -164,25 +164,10 @@ export class RoomsService {
       }
     }
 
-    const room = this.roomRepository.create({
-      name: createRoomDto.name,
-      code,
-      lyric,
-      lyricId: lyric.id,
-      hostId: hostId ?? null,
-      maxPlayers,
-      status: RoomStatus.LOBBY,
-      startedAt: null,
-      roundCount: 0,
-      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours from now
-    } as Room);
-
     this.logger.error(
-      'Failed to generate a unique room code',
-      lastError instanceof Error ? lastError.message : String(lastError),
-    this.logger.error(
-      'Failed to generate a unique room code',
-      lastError as Error,
+      `Failed to generate a unique room code after ${ROOM_CODE_MAX_ATTEMPTS} attempts: ${
+        lastError instanceof Error ? lastError.message : String(lastError)
+      }`,
     );
     throw new ConflictException('Could not generate a unique room code');
   }
