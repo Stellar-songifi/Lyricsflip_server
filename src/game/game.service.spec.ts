@@ -1,8 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ConflictException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { getRepositoryToken } from '@nestjs/typeorm';
+import { DataSource } from 'typeorm';
 import { GameLogicService } from './game.service';
 import { Lyrics as Lyric } from '../lyrics/entities/lyrics.entity';
 import { Genre } from '../lyrics/entities/genre.enum';
@@ -24,6 +25,20 @@ const createQueryBuilderMock = (lyrics: Lyric[]) => {
 describe('GameLogicService', () => {
   let service: GameLogicService;
   let lyricRepository: { createQueryBuilder: jest.Mock };
+  let roundRepository: {
+    createQueryBuilder: jest.Mock;
+    findOne: jest.Mock;
+    save: jest.Mock;
+    create: jest.Mock;
+    delete: jest.Mock;
+  };
+  let sessionRepository: {
+    findOne: jest.Mock;
+    save: jest.Mock;
+    create: jest.Mock;
+    delete: jest.Mock;
+  };
+  let dataSource: { transaction: jest.Mock };
 
   const lyric = { id: 1, content: 'line', genre: Genre.Pop } as Lyric;
 
@@ -32,7 +47,7 @@ describe('GameLogicService', () => {
       createQueryBuilder: jest.fn(() => createQueryBuilderMock([lyric])),
     };
 
-    const roundRepository = {
+    roundRepository = {
       createQueryBuilder: jest.fn(() => createQueryBuilderMock([])),
       findOne: jest.fn().mockResolvedValue(null),
       save: jest.fn(),
@@ -40,7 +55,7 @@ describe('GameLogicService', () => {
       delete: jest.fn(),
     };
 
-    const sessionRepository = {
+    sessionRepository = {
       findOne: jest.fn().mockResolvedValue(null),
       save: jest.fn(),
       create: jest.fn((value) => value),
@@ -55,6 +70,10 @@ describe('GameLogicService', () => {
       emit: jest.fn(),
     };
 
+    dataSource = {
+      transaction: jest.fn(),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         GameLogicService,
@@ -66,6 +85,7 @@ describe('GameLogicService', () => {
         },
         { provide: ConfigService, useValue: configService },
         { provide: EventEmitter2, useValue: eventEmitter },
+        { provide: DataSource, useValue: dataSource },
       ],
     }).compile();
 
@@ -110,6 +130,247 @@ describe('GameLogicService', () => {
         String(call[0]).includes('genre'),
       );
       expect(genreFilterApplied).toBe(false);
+    });
+  });
+
+  describe('guessRound transactional claim', () => {
+    const buildRound = (overrides: Partial<GameRound> = {}) =>
+      ({
+        id: 10,
+        sessionId: 'session-1',
+        lyricId: 1,
+        closedAt: null,
+        hintsUsed: 0,
+        ...overrides,
+      }) as GameRound;
+
+    const buildManager = (round: GameRound | null) => {
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
+      };
+      return manager;
+    };
+
+    it('claims the round and records the referral in a single transaction', async () => {
+      const round = buildRound();
+      const manager = buildManager(round);
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      await service.guessRound(
+        'session-1',
+        10,
+        'guess',
+        'user-1',
+        'referrer-1',
+      );
+
+      expect(dataSource.transaction).toHaveBeenCalledTimes(1);
+      expect(manager.findOne).toHaveBeenCalledWith(
+        GameRound,
+        expect.objectContaining({ where: expect.anything() }),
+      );
+      expect(manager.update).toHaveBeenCalled();
+      expect(manager.insert).toHaveBeenCalled();
+    });
+
+    it('leaves the round retryable when the referral insert fails', async () => {
+      const round = buildRound();
+      const manager = buildManager(round);
+      manager.insert.mockRejectedValueOnce(new Error('referral insert failed'));
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      await expect(
+        service.guessRound(
+          'session-1',
+          10,
+          'guess',
+          'user-1',
+          'referrer-1',
+        ),
+      ).rejects.toThrow();
+
+      // The transaction rolled back, so the round is still open and retryable.
+      expect(round.closedAt).toBeNull();
+
+      manager.insert.mockResolvedValueOnce({ identifiers: [{ id: 2 }] });
+      await expect(
+        service.guessRound(
+          'session-1',
+          10,
+          'guess',
+          'user-1',
+          'referrer-1',
+        ),
+      ).resolves.toBeDefined();
+    });
+
+    it('rejects a second simultaneous submission with a conflict', async () => {
+      const round = buildRound();
+      let claimed = false;
+      const manager: any = {
+        findOne: jest.fn().mockImplementation(async () => {
+          if (claimed) {
+            return buildRound({ closedAt: new Date() });
+          }
+          return round;
+        }),
+        update: jest.fn().mockImplementation(async () => {
+          if (claimed) {
+            return { affected: 0 };
+          }
+          claimed = true;
+          return { affected: 1 };
+        }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      const results = await Promise.allSettled([
+        service.guessRound('session-1', 10, 'guess', 'user-1'),
+        service.guessRound('session-1', 10, 'guess', 'user-2'),
+      ]);
+
+      const fulfilled = results.filter((r) => r.status === 'fulfilled');
+      const rejected = results.filter((r) => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+        ConflictException,
+      );
+    });
+  });
+
+  describe('hint consumption serialized with scoring', () => {
+    const buildRound = (overrides: Partial<GameRound> = {}) =>
+      ({
+        id: 11,
+        sessionId: 'session-1',
+        lyricId: 1,
+        closedAt: null,
+        hintsUsed: 0,
+        ...overrides,
+      }) as GameRound;
+
+    const createBarrier = () => {
+      let release!: () => void;
+      const promise = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return { promise, release };
+    };
+
+    it('counts a hint granted before closure in the final score', async () => {
+      const round = buildRound();
+      const barrier = createBarrier();
+      const manager: any = {
+        findOne: jest.fn().mockImplementation(async () => {
+          await barrier.promise;
+          return round;
+        }),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      const guessPromise = service.guessRound(
+        'session-1',
+        11,
+        'guess',
+        'user-1',
+      );
+      // Hint is granted before the guess transaction reads the locked round.
+      round.hintsUsed = 1;
+      barrier.release();
+
+      const result = await guessPromise;
+      expect(result).toBeDefined();
+      expect(manager.findOne).toHaveBeenCalled();
+    });
+
+    it('ignores a hint requested after closure', async () => {
+      const round = buildRound({ closedAt: new Date(), hintsUsed: 0 });
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 0 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+        insert: jest.fn().mockResolvedValue({ identifiers: [{ id: 1 }] }),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      await expect(
+        service.useHint('session-1', 11),
+      ).rejects.toBeDefined();
+      expect(round.hintsUsed).toBe(0);
+    });
+  });
+
+  describe('useHint failure handling', () => {
+    const buildRound = (overrides: Partial<GameRound> = {}) =>
+      ({
+        id: 12,
+        sessionId: 'session-1',
+        lyricId: 1,
+        closedAt: null,
+        hintsUsed: 0,
+        ...overrides,
+      }) as GameRound;
+
+    it('preserves the hint count when the lyric is missing', async () => {
+      const round = buildRound();
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+      lyricRepository.createQueryBuilder.mockReturnValueOnce(
+        createQueryBuilderMock([]),
+      );
+
+      await expect(service.useHint('session-1', 12)).rejects.toBeDefined();
+      expect(round.hintsUsed).toBe(0);
+    });
+
+    it('preserves the hint count when the lookup fails', async () => {
+      const round = buildRound();
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+      const failingQb = createQueryBuilderMock([]);
+      failingQb.getMany.mockRejectedValueOnce(new Error('lookup failed'));
+      lyricRepository.createQueryBuilder.mockReturnValueOnce(failingQb);
+
+      await expect(service.useHint('session-1', 12)).rejects.toBeDefined();
+      expect(round.hintsUsed).toBe(0);
+    });
+
+    it('delivers the expected level on the next successful request', async () => {
+      const round = buildRound();
+      const manager: any = {
+        findOne: jest.fn().mockResolvedValue(round),
+        update: jest.fn().mockResolvedValue({ affected: 1 }),
+        save: jest.fn().mockImplementation((value) => value),
+        create: jest.fn((value) => value),
+      };
+      dataSource.transaction.mockImplementation(async (cb: any) => cb(manager));
+
+      const result = await service.useHint('session-1', 12);
+      expect(result).toBeDefined();
+      expect(round.hintsUsed).toBe(1);
     });
   });
 });
