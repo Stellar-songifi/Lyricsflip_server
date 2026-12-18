@@ -99,6 +99,18 @@ export interface GuessResult {
   /** The answer window had closed, so the guess earned nothing. */
   timedOut?: boolean;
   hintsUsed?: number;
+  /** Points awarded for the raw answer before any modifiers. */
+  basePoints?: number;
+  /** Bonus awarded for a streak, if any. */
+  streakBonus?: number;
+  /** Multiplier applied for the lyric's difficulty. */
+  difficultyMultiplier?: number;
+  /** Points deducted for hints taken on the round. */
+  hintPenalty?: number;
+  /** Score before the final integer rounding. */
+  grossPoints?: number;
+  /** Final integer score awarded for the round. */
+  finalPoints?: number;
 }
 
 /** Everything revealed so far by the hints taken on a round. */
@@ -146,10 +158,41 @@ export class GameLogicService {
 
   /** Seconds a player has to answer, configurable per deployment. */
   private get answerWindowSeconds(): number {
-    return (
+    const configured =
       this.configService.get<number>('ROUND_ANSWER_WINDOW_SECONDS') ??
-      GAME_CONSTANTS.LIMITS.ROUND_ANSWER_WINDOW_SECONDS
+      GAME_CONSTANTS.LIMITS.ROUND_ANSWER_WINDOW_SECONDS;
+    const roundLifetime = GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS;
+
+    if (!Number.isFinite(configured) || configured <= 0) {
+      throw new Error(
+        `ROUND_ANSWER_WINDOW_SECONDS must be a positive number, got ${configured}`,
+      );
+    }
+
+    if (configured > roundLifetime) {
+      throw new Error(
+        `ROUND_ANSWER_WINDOW_SECONDS (${configured}s) cannot exceed the round lifetime ` +
+          `(${roundLifetime}s)`,
+      );
+    }
+
+    return configured;
+  }
+
+  /**
+   * Single source of truth for round timing: the issued timestamp, the hard
+   * expiry deadline and the answer window advertised to clients.
+   */
+  private computeRoundTiming(issuedAt: Date): {
+    issuedAt: Date;
+    expiresAt: Date;
+    answerWindowSeconds: number;
+  } {
+    const answerWindowSeconds = this.answerWindowSeconds;
+    const expiresAt = new Date(
+      issuedAt.getTime() + GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS * 1000,
     );
+    return { issuedAt, expiresAt, answerWindowSeconds };
   }
 
   /** Days a served lyric is excluded from a player's pool (the seen window). */
@@ -210,10 +253,8 @@ export class GameLogicService {
       await this.assertActiveParticipant(userId, sessionId);
     }
 
-    const issuedAt = new Date();
-    const expiresAt = new Date(
-      issuedAt.getTime() + GAME_CONSTANTS.LIMITS.ROUND_TIMEOUT_SECONDS * 1000,
-    );
+    const { issuedAt, expiresAt, answerWindowSeconds } =
+      this.computeRoundTiming(new Date());
 
     const round = await this.roundRepository.save(
       this.roundRepository.create({
@@ -223,7 +264,7 @@ export class GameLogicService {
         dailyDate: dailyDate ?? null,
         issuedAt,
         expiresAt,
-        answerWindowSeconds: this.answerWindowSeconds,
+        answerWindowSeconds,
         hintsUsed: 0,
         closedAt: null,
       }),
@@ -364,6 +405,12 @@ export class GameLogicService {
         points: 0,
         speedBonus: 0,
         timedOut: true,
+        basePoints: 0,
+        streakBonus: 0,
+        difficultyMultiplier: 1,
+        hintPenalty: 0,
+        grossPoints: 0,
+        finalPoints: 0,
       });
       throw new DomainException(
         ErrorCode.ROUND_EXPIRED,
@@ -444,6 +491,13 @@ export class GameLogicService {
       points: score.points,
       speedBonus: score.speedBonus,
       timedOut: score.timedOut,
+      hintsUsed: round.hintsUsed,
+      basePoints: score.basePoints,
+      streakBonus: score.streakBonus,
+      difficultyMultiplier: score.difficultyMultiplier,
+      hintPenalty: score.hintPenalty,
+      grossPoints: score.grossPoints,
+      finalPoints: score.finalPoints,
       hintsUsed,
     };
 =======
@@ -457,6 +511,12 @@ export class GameLogicService {
       points: score.points,
       speedBonus: score.speedBonus,
       timedOut: score.timedOut,
+      basePoints: score.basePoints,
+      streakBonus: score.streakBonus,
+      difficultyMultiplier: score.difficultyMultiplier,
+      hintPenalty: score.hintPenalty,
+      grossPoints: score.grossPoints,
+      finalPoints: score.finalPoints,
     });
 
     if (round.sessionId) {
@@ -810,10 +870,16 @@ export class GameLogicService {
       const cutoff = new Date(
         Date.now() - windowDays * 24 * 60 * 60 * 1000,
       );
+      const roundMeta = this.roundRepository.metadata;
+      const tableName = roundMeta.tableName;
+      const userIdColumn = roundMeta.findColumnWithPropertyName('userId')?.databaseName ?? 'userId';
+      const lyricIdColumn = roundMeta.findColumnWithPropertyName('lyricId')?.databaseName ?? 'lyricId';
+      const issuedAtColumn = roundMeta.findColumnWithPropertyName('issuedAt')?.databaseName ?? 'issuedAt';
+
       qb.andWhere(
         `lyric.id NOT IN (
-           SELECT gr.lyric_id FROM game_rounds gr
-           WHERE gr.user_id = :seenUserId AND gr.issued_at >= :seenCutoff
+           SELECT gr."${lyricIdColumn}" FROM "${tableName}" gr
+           WHERE gr."${userIdColumn}" = :seenUserId AND gr."${issuedAtColumn}" >= :seenCutoff
          )`,
         { seenUserId: options.userId, seenCutoff: cutoff },
       );
@@ -872,6 +938,12 @@ export class GameLogicService {
       points: number;
       speedBonus: number;
       timedOut: boolean;
+      basePoints: number;
+      streakBonus: number;
+      difficultyMultiplier: number;
+      hintPenalty: number;
+      grossPoints: number;
+      finalPoints: number;
     },
   ): void {
     const payload: RoundEndedPayload = {
@@ -884,6 +956,12 @@ export class GameLogicService {
       speedBonus: outcome.speedBonus,
       timedOut: outcome.timedOut,
       hintsUsed: round.hintsUsed,
+      basePoints: outcome.basePoints,
+      streakBonus: outcome.streakBonus,
+      difficultyMultiplier: outcome.difficultyMultiplier,
+      hintPenalty: outcome.hintPenalty,
+      grossPoints: outcome.grossPoints,
+      finalPoints: outcome.finalPoints,
       closedAt: new Date(),
     };
     this.events.emit(RealtimeEvent.ROUND_ENDED, payload);
