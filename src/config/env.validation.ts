@@ -111,7 +111,18 @@ export const envValidationSchema = Joi.object({
 
   // Gameplay. ROUND_ANSWER_WINDOW_SECONDS is how long a player has to score on
   // a round; SESSION_TIMEOUT_MINUTES is how long a session may sit idle.
-  ROUND_ANSWER_WINDOW_SECONDS: Joi.number().integer().min(1).default(20),
+  // ROUND_TIMEOUT_SECONDS is the hard round lifetime; the answer window must
+  // never exceed it (#652).
+  ROUND_ANSWER_WINDOW_SECONDS: Joi.number()
+    .integer()
+    .min(1)
+    .max(Joi.ref('ROUND_TIMEOUT_SECONDS'))
+    .default(20)
+    .messages({
+      'number.max':
+        'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
+    }),
+  ROUND_TIMEOUT_SECONDS: Joi.number().integer().min(1).default(120),
   SESSION_TIMEOUT_MINUTES: Joi.number().integer().min(1).default(30),
 
   // Misc. SEED_ADMIN_* are read by ProductionSafetyCheck to refuse booting
@@ -214,16 +225,17 @@ export const envValidationSchema = Joi.object({
   CALIBRATION_ENABLED: Joi.string().valid('true', 'false').default('false'),
   /**
    * Server secret mixed into the daily seed so future sets cannot be computed
-   * from public lyric ids alone. Required in production (R3-15, R3-51).
+   * from public lyric ids alone. Daily selection depends on identical
+   * configuration across instances (R3-15, R3-51).
+   *
+   * - Production: required, at least 16 characters.
+   * - Local / test: optional, defaults to an empty string.
    */
   DAILY_CHALLENGE_SALT: Joi.string().when('NODE_ENV', {
     is: 'production',
     then: Joi.string().min(16).required(),
-    otherwise: Joi.string().optional().allow(''),
+    otherwise: Joi.string().optional().allow('').default(''),
   }),
-  // Salt for the daily challenge derivation (R3-51). Required in production
-  // (see ProductionSafetyCheck).
-  DAILY_CHALLENGE_SALT: Joi.string().optional().allow(''),
   // Number of app instances expected to run behind the load balancer. When
   // greater than 1, REDIS_URL is required so caches/rate limits are shared
   // (R3-46, R3-47; see ProductionSafetyCheck).
@@ -315,4 +327,20 @@ export const envValidationSchema = Joi.object({
   THROTTLE_GUESS_LIMIT: Joi.number().integer().min(1).default(30),
   THROTTLE_EXPORT_TTL_MS: Joi.number().integer().min(1).default(60000),
   THROTTLE_EXPORT_LIMIT: Joi.number().integer().min(1).default(10),
-}).unknown(true);
+})
+  .unknown(true)
+  .custom((value: Record<string, unknown>, helpers: Joi.CustomHelpers) => {
+    const window = Number(value.ROUND_ANSWER_WINDOW_SECONDS);
+    const lifetime = Number(value.ROUND_TIMEOUT_SECONDS);
+    if (window > lifetime) {
+      return helpers.error('any.custom', {
+        message:
+          'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
+      });
+    }
+    return value;
+  })
+  .messages({
+    'any.custom':
+      'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
+  });

@@ -1,5 +1,6 @@
 import { ConfigService } from '@nestjs/config';
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   Optional,
@@ -331,6 +332,8 @@ ${grid.join('')}`;
       guessValue.length > GAME_CONSTANTS.LIMITS.MAX_GUESS_LENGTH
     ) {
       throw new BadRequestException('Invalid guess length');
+    }
+
     if (!lyricIds.includes(round.lyricId)) {
       throw new NotFoundException(
         "That lyric is not part of today's challenge",
@@ -340,7 +343,8 @@ ${grid.join('')}`;
     // Delegate scoring and window enforcement entirely to the game service.
     // guessRound measures elapsed time against game_rounds.issuedAt, which was
     // set by the server when the round was issued — the client cannot influence
-    // the timer.
+    // the timer. It also applies the stored aliases for the selected answer
+    // type, so daily scoring matches solo play.
     const result = await this.gameService.guessRound(userId, {
       roundId: dto.roundId,
       guessType: dto.guessType,
@@ -351,7 +355,6 @@ ${grid.join('')}`;
     // window has elapsed scores 0 regardless of correctness.
     const withinWindow = this.isWithinAnswerWindow(dto);
     const points = withinWindow ? (result.points ?? 0) : 0;
-    const points = result.points ?? 0;
 
     let bestDailyStreak: number | undefined;
     try {
@@ -382,7 +385,7 @@ ${grid.join('')}`;
           await manager.insert(DailyChallengeAttempt, {
             userId,
             challengeDate: date,
-            lyricId: dto.lyricId,
+            lyricId: round.lyricId,
             guessType: dto.guessType,
             isCorrect: result.isCorrect,
             points,
@@ -392,14 +395,6 @@ ${grid.join('')}`;
             ?.bestDailyStreak;
         },
       );
-      await this.attemptRepository.insert({
-        userId,
-        challengeDate: date,
-        lyricId: round.lyricId,
-        guessType: dto.guessType,
-        isCorrect: result.isCorrect,
-        points,
-      });
     } catch (error) {
       if ((error as { code?: string }).code === UNIQUE_VIOLATION) {
         throw new ConflictException(
@@ -414,7 +409,6 @@ ${grid.join('')}`;
     }
 
     if (result.isCorrect && withinWindow) {
-    if (result.isCorrect && !result.timedOut) {
       await this.xpService.handleCorrectGuess(userId);
     }
 
@@ -504,6 +498,8 @@ ${grid.join('')}`;
     attempts: DailyChallengeAttempt[],
   ): void {
     const correct = attempts.filter((attempt) => attempt.isCorrect).length;
+
+    const points = attempts.reduce((sum, attempt) => sum + attempt.points, 0);
 
     const payload = {
       userId,

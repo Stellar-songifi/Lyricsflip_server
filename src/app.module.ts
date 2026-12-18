@@ -193,6 +193,7 @@ const i18nImports = i18nPath
     MetricsModule,
     AchievementsModule,
     JobsModule,
+    HealthModule,
   ],
   controllers: [AppController],
   providers: [
