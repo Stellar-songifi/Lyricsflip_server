@@ -11,6 +11,44 @@ describe('GameLogicService', () => {
   let service: GameLogicService;
   let repository: jest.Mocked<Repository<Lyrics>>;
   let queryBuilder: jest.Mocked<SelectQueryBuilder<Lyrics>>;
+  let activeLyrics: Lyrics[];
+
+  const lyrics = [
+    {
+      id: 1,
+      lyricSnippet: 'First lyric snippet',
+      songTitle: 'First Song',
+      artist: 'First Artist',
+    },
+    {
+      id: 2,
+      lyricSnippet: 'Second lyric snippet',
+      songTitle: 'Second Song',
+      artist: 'Second Artist',
+    },
+    {
+      id: 3,
+      lyricSnippet: 'Third lyric snippet',
+      songTitle: 'Third Song',
+      artist: 'Third Artist',
+    },
+  ].map((fields) => ({
+    ...fields,
+    category: 'Pop',
+    decade: '2020s',
+    genre: Genre.Pop,
+    difficulty: 3,
+    isActive: true,
+    timesUsed: 0,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+    content: `${fields.lyricSnippet} full content`,
+    createdBy: {
+      id: 1,
+      username: 'testuser',
+      email: 'test@example.com',
+    } as unknown as User,
+  })) as Lyrics[];
 
   const mockLyric: Lyrics = {
     id: 1,
@@ -34,14 +72,32 @@ describe('GameLogicService', () => {
   };
 
   beforeEach(async () => {
+    activeLyrics = [...lyrics];
+
     // Create mock query builder
     queryBuilder = {
       select: jest.fn().mockReturnThis(),
       andWhere: jest.fn().mockReturnThis(),
       skip: jest.fn().mockReturnThis(),
       take: jest.fn().mockReturnThis(),
-      getCount: jest.fn(),
-      getOne: jest.fn(),
+      getCount: jest.fn().mockImplementation(() => {
+        const excludedIds = queryBuilder.andWhere.mock.calls
+          .filter(([condition]) => condition === 'lyrics.id NOT IN (:...excludeIds)')
+          .flatMap(([, parameters]) => parameters?.excludeIds ?? []);
+        return Promise.resolve(
+          activeLyrics.filter((lyric) => !excludedIds.includes(lyric.id)).length,
+        );
+      }),
+      getOne: jest.fn().mockImplementation(() => {
+        const excludedIds = queryBuilder.andWhere.mock.calls
+          .filter(([condition]) => condition === 'lyrics.id NOT IN (:...excludeIds)')
+          .flatMap(([, parameters]) => parameters?.excludeIds ?? []);
+        const available = activeLyrics.filter(
+          (lyric) => !excludedIds.includes(lyric.id),
+        );
+        const offset = queryBuilder.skip.mock.lastCall?.[0] ?? 0;
+        return Promise.resolve(available[offset] ?? null);
+      }),
       getRawMany: jest.fn(),
       orderBy: jest.fn().mockReturnThis(),
       where: jest.fn().mockReturnThis(),
@@ -49,7 +105,9 @@ describe('GameLogicService', () => {
 
     // Create mock repository
     const mockRepository = {
-      findOne: jest.fn(),
+      findOne: jest.fn(({ where }: { where: { id: number } }) =>
+        Promise.resolve(activeLyrics.find((lyric) => lyric.id === where.id) ?? null),
+      ),
       createQueryBuilder: jest.fn().mockReturnValue(queryBuilder),
     };
 
@@ -69,20 +127,18 @@ describe('GameLogicService', () => {
 
   afterEach(() => {
     jest.clearAllMocks();
+    activeLyrics = [...lyrics];
   });
 
   describe('getRandomLyric', () => {
     it('should return a random lyric with no filters', async () => {
-      queryBuilder.getCount.mockResolvedValue(10);
-      queryBuilder.getOne.mockResolvedValue(mockLyric);
-
       const result = await service.getRandomLyric();
 
       expect(result).toEqual({
         id: 1,
-        lyricSnippet: 'Test lyric snippet for testing',
-        songTitle: 'Test Song',
-        artist: 'Test Artist',
+        lyricSnippet: 'First lyric snippet',
+        songTitle: 'First Song',
+        artist: 'First Artist',
         category: 'Pop',
         decade: '2020s',
         genre: 'Pop',
@@ -95,9 +151,6 @@ describe('GameLogicService', () => {
     });
 
     it('should apply category filter when provided', async () => {
-      queryBuilder.getCount.mockResolvedValue(5);
-      queryBuilder.getOne.mockResolvedValue(mockLyric);
-
       await service.getRandomLyric({ category: 'Pop' });
 
       expect(queryBuilder.andWhere).toHaveBeenCalledWith(
@@ -107,9 +160,6 @@ describe('GameLogicService', () => {
     });
 
     it('should apply decade filter when provided', async () => {
-      queryBuilder.getCount.mockResolvedValue(5);
-      queryBuilder.getOne.mockResolvedValue(mockLyric);
-
       await service.getRandomLyric({ decade: '2020s' });
 
       expect(queryBuilder.andWhere).toHaveBeenCalledWith(
@@ -119,9 +169,6 @@ describe('GameLogicService', () => {
     });
 
     it('should apply genre filter when provided', async () => {
-      queryBuilder.getCount.mockResolvedValue(5);
-      queryBuilder.getOne.mockResolvedValue(mockLyric);
-
       await service.getRandomLyric({ genre: 'Pop' });
 
       expect(queryBuilder.andWhere).toHaveBeenCalledWith(
@@ -131,9 +178,6 @@ describe('GameLogicService', () => {
     });
 
     it('should exclude specified lyric IDs', async () => {
-      queryBuilder.getCount.mockResolvedValue(8);
-      queryBuilder.getOne.mockResolvedValue(mockLyric);
-
       await service.getRandomLyric({ excludeIds: [1, 2, 3] });
 
       expect(queryBuilder.andWhere).toHaveBeenCalledWith(
@@ -143,7 +187,7 @@ describe('GameLogicService', () => {
     });
 
     it('should throw NotFoundException when no lyrics found', async () => {
-      queryBuilder.getCount.mockResolvedValue(0);
+      activeLyrics = [];
 
       await expect(service.getRandomLyric()).rejects.toThrow(
         new NotFoundException(
@@ -153,12 +197,22 @@ describe('GameLogicService', () => {
     });
 
     it('should throw NotFoundException when query returns null', async () => {
-      queryBuilder.getCount.mockResolvedValue(10);
-      queryBuilder.getOne.mockResolvedValue(null);
+      jest.spyOn(Math, 'random').mockReturnValue(0.99);
 
       await expect(service.getRandomLyric()).rejects.toThrow(
         new NotFoundException('Failed to fetch random lyric'),
       );
+    });
+
+    it('uses the active lyrics list for both selected IDs and snippets', async () => {
+      activeLyrics = [lyrics[1], lyrics[2]];
+
+      const result = await service.getMultipleRandomLyrics(2);
+
+      expect(result).toEqual([
+        expect.objectContaining({ id: 2, lyricSnippet: 'Second lyric snippet' }),
+        expect.objectContaining({ id: 3, lyricSnippet: 'Third lyric snippet' }),
+      ]);
     });
   });
 
@@ -282,22 +336,6 @@ describe('GameLogicService', () => {
 
   describe('getMultipleRandomLyrics', () => {
     it('should return multiple unique lyrics', async () => {
-      const mockLyrics = [
-        { ...mockLyric, id: 1 },
-        { ...mockLyric, id: 2 },
-        { ...mockLyric, id: 3 },
-      ];
-
-      queryBuilder.getCount
-        .mockResolvedValueOnce(10)
-        .mockResolvedValueOnce(9)
-        .mockResolvedValueOnce(8);
-
-      queryBuilder.getOne
-        .mockResolvedValueOnce(mockLyrics[0])
-        .mockResolvedValueOnce(mockLyrics[1])
-        .mockResolvedValueOnce(mockLyrics[2]);
-
       const result = await service.getMultipleRandomLyrics(3);
 
       expect(result).toHaveLength(3);
