@@ -6,6 +6,7 @@ import {
   CreateDateColumn,
   UpdateDateColumn,
   JoinColumn,
+  Index,
 } from 'typeorm';
 import { User } from '../../users/entities/user.entity';
 
@@ -31,6 +32,11 @@ export enum GameMode {
 }
 
 @Entity('game_sessions')
+@Index(
+  'UQ_game_sessions_pending_continuation',
+  ['previousMatchId'],
+  { unique: true, where: "\"status\" = 'waiting_for_player'" },
+)
 export class GameSession {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -106,4 +112,16 @@ export class GameSession {
 
   @Column({ type: 'timestamptz', nullable: true })
   completedAt: Date;
+
+  @Column({ type: 'uuid', nullable: true })
+  seriesId: string | null;
+
+  @Column({ type: 'int', nullable: true })
+  seriesLength: number | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  previousMatchId: string | null;
+
+  @Column({ type: 'uuid', nullable: true })
+  successorId: string | null;
 }
