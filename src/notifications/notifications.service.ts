@@ -21,6 +21,14 @@ import { RealtimePublisher } from '../realtime/realtime.publisher';
 
 const RETENTION_DAYS = 90;
 
+export const NOTIFICATION_READ_STATE = 'notification:read_state';
+
+export interface NotificationReadStatePayload {
+  unreadCount: number;
+  notificationId?: string;
+  readAt?: Date;
+}
+
 export interface NotificationQueryOptions {
   page?: number;
   limit?: number;
@@ -130,6 +138,8 @@ export class NotificationsService {
 
     this.realtimePublisher.toUser(notification.userId, 'notification', saved);
 
+    await this.publishReadState(notification.userId, { notificationId: saved.id });
+
     // Deliver a push notification when the app is closed. PushService enforces
     // per-type preferences and quiet hours, and prunes dead subscriptions.
     if (this.pushService) {
@@ -207,6 +217,7 @@ export class NotificationsService {
     if (!notification.readAt) {
       notification.readAt = new Date();
       await this.notificationRepository.save(notification);
+      await this.publishReadState(userId, { notificationId: id, readAt: notification.readAt });
     }
 
     return notification;
@@ -218,7 +229,38 @@ export class NotificationsService {
       { readAt: new Date() },
     );
 
-    return result.affected ?? 0;
+    const affected = result.affected ?? 0;
+    if (affected > 0) {
+      await this.publishReadState(userId);
+    }
+
+    return affected;
+  }
+
+  async getUnreadCount(userId: string): Promise<number> {
+    const count = await this.notificationRepository.count({
+      where: { userId, readAt: null },
+    });
+
+    return Math.max(0, count);
+  }
+
+  async getReconnectSyncPayload(userId: string): Promise<NotificationReadStatePayload> {
+    const unreadCount = await this.getUnreadCount(userId);
+    return { unreadCount };
+  }
+
+  private async publishReadState(
+    userId: string,
+    extra: { notificationId?: string; readAt?: Date } = {},
+  ): Promise<void> {
+    const unreadCount = await this.getUnreadCount(userId);
+    const payload: NotificationReadStatePayload = {
+      unreadCount: Math.max(0, unreadCount),
+      ...extra,
+    };
+
+    this.realtimePublisher.toUser(userId, NOTIFICATION_READ_STATE, payload);
   }
 
   // Per-user deletion (scoped to the requesting user)
@@ -226,6 +268,8 @@ export class NotificationsService {
     const result = await this.notificationRepository.delete({ userId });
 
     this.logger.log(`Cleared ${result.affected ?? 0} notifications for user ${userId}`);
+
+    await this.publishReadState(userId);
 
     return result.affected ?? 0;
   }

@@ -286,6 +286,14 @@ export class User {
   })
   preferredDecade?: MusicDecade;
 
+  /**
+   * IANA timezone identifier (e.g. "America/New_York") used to evaluate
+   * player-local schedules such as quiet hours. Defaults to UTC.
+   */
+  @Expose({ groups: PRIVATE_USER_GROUPS })
+  @Column({ type: 'varchar', length: 64, nullable: true, default: 'UTC' })
+  timezone?: string | null;
+
   @Exclude()
   @OneToMany(() => GameSession, (gameSession) => gameSession.player)
   gameSessions: GameSession[];

@@ -15,6 +15,7 @@ export enum RealtimeEvent {
   TOURNAMENT_BRACKET_UPDATED = 'tournament.bracket_updated',
   WAGER_STAKED = 'wager.staked',
   WAGER_SETTLED = 'wager.settled',
+  NOTIFICATION_READ_STATE = 'notification.read_state',
 }
 
 /**
@@ -106,6 +107,14 @@ export interface TournamentBracketUpdatedPayload {
   updatedAt?: Date;
 }
 
+export interface NotificationReadStatePayload {
+  userId: string;
+  /** The notification marked read, or `null` when all were marked read. */
+  notificationId: string | null;
+  unreadCount: number;
+  updatedAt: Date;
+}
+
 /** Payload of the `connected` handshake event, carrying the contract version. */
 export interface ConnectedPayload {
   protocolVersion: number;
@@ -166,6 +175,7 @@ export interface ServerToClientEvents {
   ) => void;
   'wager.staked': (payload: WagerStakedPayload) => void;
   'wager.settled': (payload: WagerSettledPayload) => void;
+  'notification.read_state': (payload: NotificationReadStatePayload) => void;
   newLyric: (payload: NewLyricPayload) => void;
   guessResult: (payload: GuessResultPayload) => void;
   hintResult: (payload: HintResultPayload) => void;
@@ -199,6 +209,7 @@ export interface RealtimeEventPayloads {
   [RealtimeEvent.TOURNAMENT_BRACKET_UPDATED]: TournamentBracketUpdatedPayload;
   [RealtimeEvent.WAGER_STAKED]: WagerStakedPayload;
   [RealtimeEvent.WAGER_SETTLED]: WagerSettledPayload;
+  [RealtimeEvent.NOTIFICATION_READ_STATE]: NotificationReadStatePayload;
 }
 
 /** Injection token for the in-process realtime event publisher. */
