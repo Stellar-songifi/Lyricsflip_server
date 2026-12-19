@@ -101,6 +101,57 @@ describe('env validation schema', () => {
     expect(result.value.DAILY_CHALLENGE_SALT).toBeTruthy();
   });
 
+  describe('HTTP timeout validation', () => {
+    const baseEnv = {
+      NODE_ENV: 'test',
+      JWT_SECRET: 'test-secret',
+      DATABASE_URL: 'postgres://user:password@localhost:5432/test',
+    };
+
+    it('rejects a zero request timeout', () => {
+      const result = envValidationSchema.validate({
+        ...baseEnv,
+        HTTP_REQUEST_TIMEOUT_MS: 0,
+      });
+      expect(result.error).toBeDefined();
+    });
+
+    it('rejects a zero headers timeout', () => {
+      const result = envValidationSchema.validate({
+        ...baseEnv,
+        HTTP_HEADERS_TIMEOUT_MS: 0,
+      });
+      expect(result.error).toBeDefined();
+    });
+
+    it('rejects headers timeout greater than request timeout', () => {
+      const result = envValidationSchema.validate({
+        ...baseEnv,
+        HTTP_REQUEST_TIMEOUT_MS: 10000,
+        HTTP_HEADERS_TIMEOUT_MS: 20000,
+      });
+      expect(result.error).toBeDefined();
+    });
+
+    it('accepts valid custom durations unchanged', () => {
+      const result = envValidationSchema.validate({
+        ...baseEnv,
+        HTTP_REQUEST_TIMEOUT_MS: 45000,
+        HTTP_HEADERS_TIMEOUT_MS: 15000,
+        HTTP_KEEP_ALIVE_TIMEOUT_MS: 70000,
+      }) as Joi.ValidationResult<{
+        HTTP_REQUEST_TIMEOUT_MS?: number;
+        HTTP_HEADERS_TIMEOUT_MS?: number;
+        HTTP_KEEP_ALIVE_TIMEOUT_MS?: number;
+      }>;
+
+      expect(result.error).toBeUndefined();
+      expect(result.value.HTTP_REQUEST_TIMEOUT_MS).toBe(45000);
+      expect(result.value.HTTP_HEADERS_TIMEOUT_MS).toBe(15000);
+      expect(result.value.HTTP_KEEP_ALIVE_TIMEOUT_MS).toBe(70000);
+    });
+  });
+
   describe('production DAILY_CHALLENGE_SALT fixtures', () => {
     const baseProdEnv = {
       NODE_ENV: 'production',

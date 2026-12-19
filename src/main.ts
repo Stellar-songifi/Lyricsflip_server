@@ -14,33 +14,7 @@ import { configureApp } from './app.setup';
 import { RedisIoAdapter } from './realtime/redis-io.adapter';
 import { runProductionSafetyCheck } from './config/production-safety.check';
 import { allowsWebSocketWithoutOrigin } from './common/security/cors';
-
-/**
- * Reads a positive integer of milliseconds from the environment, falling back
- * to the documented default when unset or invalid.
- *
- * Defaults:
- * - HTTP_REQUEST_TIMEOUT_MS = 30000 (max time to receive a complete request;
- *   bounds slow-loris style clients)
- * - HTTP_HEADERS_TIMEOUT_MS = 20000 (max time to receive request headers;
- *   must be lower than requestTimeout)
- * - HTTP_KEEP_ALIVE_TIMEOUT_MS = 65000 (idle keep-alive lifetime; kept higher
- *   than the AWS ALB default idle timeout of 60s so the load balancer always
- *   closes the connection first and never reuses a socket the server closed)
- */
-function readTimeoutMs(name: string, fallback: number): number {
-  const raw = process.env[name];
-  if (raw === undefined || raw.trim() === '') {
-    return fallback;
-  }
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new Error(
-      `${name} must be a positive integer (milliseconds), got "${raw}"`,
-    );
-  }
-  return value;
-}
+import { validateHttpTimeouts } from './config/env.validation';
 
 /**
  * JSON and urlencoded body size limit. Override with HTTP_BODY_LIMIT
@@ -60,6 +34,14 @@ async function bootstrap() {
       );
     }
   }
+
+  // Resolve and validate all HTTP timeout settings together before the app is
+  // created so zero or reversed durations fail fast at startup.
+  const {
+    requestTimeoutMs,
+    headersTimeoutMs,
+    keepAliveTimeoutMs,
+  } = validateHttpTimeouts(process.env);
 
   // Instantiate the Winston logger before the app so bootstrap messages
   // also go through it.
@@ -150,17 +132,9 @@ async function bootstrap() {
   // intermittent 502s from reusing sockets the server has already closed.
   // See docs/DEPLOYMENT.md for the recommended load balancer settings.
   const httpServer = app.getHttpServer();
-  const requestTimeout = readTimeoutMs('HTTP_REQUEST_TIMEOUT_MS', 30_000);
-  const headersTimeout = readTimeoutMs('HTTP_HEADERS_TIMEOUT_MS', 20_000);
-  const keepAliveTimeout = readTimeoutMs('HTTP_KEEP_ALIVE_TIMEOUT_MS', 65_000);
-  if (headersTimeout > requestTimeout) {
-    throw new Error(
-      'HTTP_HEADERS_TIMEOUT_MS must not exceed HTTP_REQUEST_TIMEOUT_MS',
-    );
-  }
-  httpServer.requestTimeout = requestTimeout;
-  httpServer.headersTimeout = headersTimeout;
-  httpServer.keepAliveTimeout = keepAliveTimeout;
+  httpServer.requestTimeout = requestTimeoutMs;
+  httpServer.headersTimeout = headersTimeoutMs;
+  httpServer.keepAliveTimeout = keepAliveTimeoutMs;
 
   const port = process.env.PORT ?? 3000;
   // All interfaces by default: inside a container, localhost is only the

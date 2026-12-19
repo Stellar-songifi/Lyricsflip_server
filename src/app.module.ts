@@ -103,10 +103,15 @@ const i18nImports = i18nPath
     // back to English. Registration is deferred when no catalogue directory is
     // present so a clean install can still boot.
     ...i18nImports,
+    // Single registration for the default throttling policy (#732).
+    // When REDIS_URL is configured, all instances share the Redis-backed
+    // throttler store; otherwise we explicitly fall back to the in-memory
+    // local store. Exactly one default policy is always returned.
     ThrottlerModule.forRootAsync({
       imports: [ConfigModule],
       inject: [ConfigService],
       useFactory: async (configService: ConfigService) => {
+        const throttlers = [defaultThrottle()];
         const redisUrl = configService.get<string>('REDIS_URL');
 
         if (redisUrl) {
@@ -114,14 +119,14 @@ const i18nImports = i18nPath
             '@nest-lab/throttler-storage-redis'
           );
           return {
-            throttlers: [defaultThrottle()],
+            throttlers,
             storage: new ThrottlerStorageRedisService(redisUrl),
           };
         }
 
-        // In-memory fallback (single instance / local dev)
+        // Explicit in-memory fallback (single instance / local dev)
         return {
-          throttlers: [defaultThrottle()],
+          throttlers,
         };
       },
     }),
