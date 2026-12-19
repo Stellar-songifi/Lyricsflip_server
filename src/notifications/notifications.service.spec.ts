@@ -288,4 +288,86 @@ describe('NotificationsService', () => {
       expect(eventEmitter.emit).toHaveBeenCalledWith('user.achievement_unlocked', expect.any(Object));
     });
   });
+
+  describe('read-state synchronization', () => {
+    const makeNotification = (id: string, userId: string, isRead = false) => ({
+      id,
+      userId,
+      message: `Notification ${id}`,
+      type: 'generic',
+      isRead,
+      createdAt: new Date(),
+    });
+
+    beforeEach(() => {
+      notificationRepository.find.mockResolvedValue([
+        makeNotification('n1', 'user1', false),
+        makeNotification('n2', 'user1', false),
+        makeNotification('n3', 'user1', true),
+      ]);
+    });
+
+    it('should publish read-state change with unread count after markAsRead succeeds', async () => {
+      await service.markAsRead('n1', 'user1');
+
+      expect(notificationRepository.save).toHaveBeenCalled();
+      expect(realtimePublisher.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user1',
+          unreadCount: expect.any(Number),
+        }),
+      );
+      const published = realtimePublisher.publish.mock.calls[0][0];
+      expect(published.unreadCount).toBeGreaterThanOrEqual(0);
+    });
+
+    it('should publish read-state change with unread count after markAllAsRead succeeds', async () => {
+      await service.markAllAsRead('user1');
+
+      expect(notificationRepository.save).toHaveBeenCalled();
+      expect(realtimePublisher.publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user1',
+          unreadCount: 0,
+        }),
+      );
+    });
+
+    it('should not publish read-state change when the write fails', async () => {
+      notificationRepository.save.mockRejectedValueOnce(new Error('db failure'));
+
+      await expect(service.markAsRead('n1', 'user1')).rejects.toThrow('db failure');
+      expect(realtimePublisher.publish).not.toHaveBeenCalled();
+    });
+
+    it('should include unread count in reconnect synchronization', async () => {
+      const sync = await service.getReconnectSyncState('user1');
+
+      expect(sync).toEqual(
+        expect.objectContaining({
+          unreadCount: expect.any(Number),
+        }),
+      );
+      expect(sync.unreadCount).toBeGreaterThanOrEqual(0);
+    });
+
+    it('should never produce a negative unread count when marking repeatedly', async () => {
+      await service.markAsRead('n1', 'user1');
+      await service.markAsRead('n1', 'user1');
+      await service.markAsRead('n1', 'user1');
+
+      const calls = realtimePublisher.publish.mock.calls;
+      expect(calls.length).toBeGreaterThan(0);
+      for (const [payload] of calls) {
+        expect(payload.unreadCount).toBeGreaterThanOrEqual(0);
+      }
+
+      await service.markAllAsRead('user1');
+      await service.markAllAsRead('user1');
+
+      for (const [payload] of realtimePublisher.publish.mock.calls) {
+        expect(payload.unreadCount).toBeGreaterThanOrEqual(0);
+      }
+    });
+  });
 }); 

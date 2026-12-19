@@ -938,6 +938,78 @@ describe('WagerService', () => {
     });
   });
 
+  describe('getUserWagerPage', () => {
+    const pageQueryBuilder = (rows: Wager[], total: number) => ({
+      leftJoinAndSelect: jest.fn().mockReturnThis(),
+      where: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
+      take: jest.fn().mockReturnThis(),
+      skip: jest.fn().mockReturnThis(),
+      getManyAndCount: jest.fn().mockResolvedValue([rows, total]),
+      getMany: jest.fn().mockResolvedValue(rows),
+    });
+
+    it('preserves stored rows and total when a pot lookup fails', async () => {
+      const healthy = wagerRow({ id: 'wager-healthy', sessionId: 'session-a' });
+      const affected = wagerRow({
+        id: 'wager-affected',
+        sessionId: 'session-b',
+      });
+      const queryBuilder = pageQueryBuilder([healthy, affected], 42);
+      mockWagerRepository.createQueryBuilder.mockReturnValue(queryBuilder);
+
+      // The contract/ledger lookup fails for the affected entry only.
+      mockTokenService.getUserBalance.mockRejectedValue(
+        new Error('rpc unavailable'),
+      );
+
+      const page = await service.getUserWagerPage(mockPlayerA.id, 10, 0);
+
+      expect(page.total).toBe(42);
+      expect(page.items).toHaveLength(2);
+      expect(page.items.map((item: any) => item.id)).toEqual([
+        'wager-healthy',
+        'wager-affected',
+      ]);
+    });
+
+    it('marks the affected entry with an unavailable freshness indicator', async () => {
+      const affected = wagerRow({
+        id: 'wager-affected',
+        sessionId: 'session-b',
+      });
+      const queryBuilder = pageQueryBuilder([affected], 1);
+      mockWagerRepository.createQueryBuilder.mockReturnValue(queryBuilder);
+      mockTokenService.getUserBalance.mockRejectedValue(
+        new Error('rpc unavailable'),
+      );
+
+      const page = await service.getUserWagerPage(mockPlayerA.id, 10, 0);
+      const entry = page.items[0] as any;
+
+      expect(entry.freshness).toBeDefined();
+      expect(entry.freshness).not.toBe('fresh');
+      expect(entry.freshnessUnavailable).toBe(true);
+    });
+
+    it('distinguishes unavailable data from a genuinely missing deadline', async () => {
+      const missingDeadline = wagerRow({
+        id: 'wager-no-deadline',
+        sessionId: 'session-c',
+        deadline: null as any,
+      });
+      const queryBuilder = pageQueryBuilder([missingDeadline], 1);
+      mockWagerRepository.createQueryBuilder.mockReturnValue(queryBuilder);
+      mockTokenService.getUserBalance.mockResolvedValue(toStroops('100'));
+
+      const page = await service.getUserWagerPage(mockPlayerA.id, 10, 0);
+      const entry = page.items[0] as any;
+
+      expect(entry.deadline).toBeNull();
+      expect(entry.freshnessUnavailable).not.toBe(true);
+    });
+  });
+
   describe('settle', () => {
     it('releases the pot to the winner', async () => {
       mockWagerRepository.findOne.mockResolvedValue(wagerRow());

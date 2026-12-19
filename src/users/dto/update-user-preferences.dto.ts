@@ -1,6 +1,33 @@
-import { ApiProperty } from '@nestjs/swagger';
-import { IsOptional, IsEnum } from 'class-validator';
+import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { IsOptional, IsEnum, Validate } from 'class-validator';
+import {
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
+  ValidationArguments,
+} from 'class-validator';
 import { MusicGenre, MusicDecade } from '../entities/user.entity';
+
+@ValidatorConstraint({ name: 'isValidIanaTimezone', async: false })
+export class IsValidIanaTimezoneConstraint
+  implements ValidatorConstraintInterface
+{
+  validate(value: unknown): boolean {
+    if (typeof value !== 'string' || value.trim() === '') {
+      return false;
+    }
+
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  defaultMessage(args: ValidationArguments): string {
+    return `${args.property} must be a valid IANA timezone (e.g. "America/New_York")`;
+  }
+}
 
 export class UpdateUserPreferencesDto {
   @ApiProperty({
@@ -22,4 +49,13 @@ export class UpdateUserPreferencesDto {
   @IsOptional()
   @IsEnum(MusicDecade, { message: 'Invalid music decade' })
   preferredDecade?: MusicDecade;
+
+  @ApiPropertyOptional({
+    description:
+      'User\'s IANA timezone used to evaluate quiet hours (e.g. "America/New_York")',
+    example: 'America/New_York',
+  })
+  @IsOptional()
+  @Validate(IsValidIanaTimezoneConstraint)
+  timezone?: string;
 }
