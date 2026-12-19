@@ -19,6 +19,35 @@ import { MAX_PAGE_SIZE } from '../common/dto/pagination-query.dto';
 import { normalizeDecade } from '../game/progression.util';
 import { AdminLyricSortBy, SortOrder } from '../admin/dto/admin-query.dto';
 import { snippetLength, truncateSnippet } from './snippet.util';
+import { catalogKey } from './catalog-key';
+
+export type BulkUpsertMode = 'upsert' | 'create-only';
+
+export type BulkUpsertRowStatus = 'inserted' | 'updated' | 'skipped';
+
+/** Per-batch outcome of bulkUpsert (R4-079), in input order. */
+export interface BulkUpsertResult {
+  inserted: number;
+  updated: number;
+  skipped: number;
+  rows: Array<{ index: number; status: BulkUpsertRowStatus; id: number }>;
+}
+
+/** Fields the import compares to decide between "updated" and "skipped". */
+const IMPORT_COMPARED_FIELDS = [
+  'artist',
+  'artistAliases',
+  'songTitle',
+  'titleAliases',
+  'lyricSnippet',
+  'category',
+  'genre',
+  'decade',
+  'difficulty',
+  'source',
+  'sourceUrl',
+  'licence',
+] as const;
 
 /**
  * Maximum length of a lyric snippet served to players. Full lyric text is
@@ -380,32 +409,11 @@ export class LyricsService {
   }
 
   async create(createLyricsDto: CreateLyricsDto, user: User): Promise<Lyrics> {
-    // Derive lyricSnippet from content when the caller did not supply one.
-    // The entity column is non-nullable so we must guarantee a value here.
-    const lyricSnippet = LyricsService.deriveSnippet(createLyricsDto);
-
-    this.assertSnippetWithinLimit(lyricSnippet);
-    if (!lyricSnippet) {
-      throw new BadRequestException(
-        'Either lyricSnippet or content must be provided',
-      );
-    }
-
-    // Full lyric text is only used above to derive the snippet; it is never
-    // stored (R2-89, CONTENT_POLICY.md).
-    const fields = { ...createLyricsDto };
-    delete fields.content;
-
+    // Snippet derivation, decade/genre checks and the catalogue key all go
+    // through normalizeLyricFields, shared with update and bulkUpsert.
     const lyrics = this.lyricsRepository.create({
-      ...fields,
-      content: null as unknown as string,
-      lyricSnippet,
+      ...this.normalizeLyricFields(createLyricsDto),
       addedBy: user?.id ?? null,
-      // Store decades in the canonical "1990s" format used by the seed and
-      // the MusicDecade preference enum.
-      decade: createLyricsDto.decade
-        ? normalizeDecade(createLyricsDto.decade.toString()) ?? undefined
-        : undefined,
       createdBy: user,
     });
     const savedLyrics = (await this.lyricsRepository.save(lyrics)) as Lyrics;
@@ -415,6 +423,70 @@ export class LyricsService {
     return savedLyrics;
   }
 
+
+  /**
+   * R4-078: the single place lyric fields are normalised, for create, update
+   * and import alike. Everything is validated before anything is returned,
+   * so a caller that throws here has touched neither storage nor cache.
+   *
+   * With `existing` (a patch), omitted fields keep their stored values: a
+   * decade-only edit leaves the snippet as it is. Without it (a create or an
+   * import row) a snippet or content is required.
+   */
+  normalizeLyricFields(
+    input: Partial<CreateLyricsDto>,
+    existing?: Lyrics,
+  ): Partial<Lyrics> {
+    const { content, lyricSnippet, decade, ...rest } = (input ?? {}) as Partial<
+      CreateLyricsDto
+    > & { content?: string | null };
+    const fields: Partial<Lyrics> = {};
+    for (const [key, value] of Object.entries(rest)) {
+      if (value !== undefined) (fields as Record<string, unknown>)[key] = value;
+    }
+
+    const touchesSnippet =
+      LyricsService.hasValue(lyricSnippet) || LyricsService.hasValue(content);
+    if (touchesSnippet || !existing) {
+      const snippet = LyricsService.deriveSnippet({ lyricSnippet, content });
+      if (!snippet) {
+        throw new BadRequestException(
+          'Either lyricSnippet or content must be provided',
+        );
+      }
+      this.assertSnippetWithinLimit(snippet);
+      fields.lyricSnippet = snippet;
+    }
+
+    // Canonical "1990s" decade, as stored by the seed and MusicDecade.
+    if (LyricsService.hasValue(decade)) {
+      fields.decade = LyricsService.assertDecade(decade as string | number);
+    }
+    if (LyricsService.hasValue(fields.genre)) {
+      fields.genre = LyricsService.assertGenre(fields.genre as string);
+    }
+
+    const artist = fields.artist ?? existing?.artist;
+    const songTitle = fields.songTitle ?? existing?.songTitle;
+    if (artist !== undefined || songTitle !== undefined) {
+      fields.catalogKey = catalogKey(artist, songTitle);
+    }
+
+    // Full lyric text is only used to derive the snippet; it is never stored
+    // (R2-89, CONTENT_POLICY.md).
+    fields.content = null as unknown as string;
+    return fields;
+  }
+
+  /** True when applying `fields` to `current` would change a stored value. */
+  private static importChanges(current: Lyrics, fields: Partial<Lyrics>): boolean {
+    return IMPORT_COMPARED_FIELDS.some((key) => {
+      if (!(key in fields)) return false;
+      const next = (fields as Record<string, unknown>)[key];
+      const prev = (current as unknown as Record<string, unknown>)[key];
+      return JSON.stringify(next ?? null) !== JSON.stringify(prev ?? null);
+    });
+  }
 
   /**
    * The snippet a lyric is stored with: the caller's snippet, or the start of
@@ -805,26 +877,26 @@ export class LyricsService {
   }
 
   /**
-   * Return the (artist, songTitle) pairs that already exist, as
-   * `${artist}\u0000${songTitle}` keys. Used by the import to split rows
-   * into creates and updates.
+   * Return the catalogue keys (see catalog-key.ts) among `keys` that already
+   * exist. Used by the import preview to split rows into creates and
+   * updates; bulkUpsert makes the final call inside its transaction.
    */
   async findExistingKeys(
     keys: Array<{ artist: string; songTitle: string }>,
   ): Promise<Set<string>> {
-    const artists = Array.from(
-      new Set((keys ?? []).map((k) => k.artist?.trim()).filter(Boolean)),
+    const wanted = Array.from(
+      new Set((keys ?? []).map((k) => catalogKey(k.artist, k.songTitle))),
     );
-    if (artists.length === 0) {
+    if (wanted.length === 0) {
       return new Set();
     }
 
     const existing = await this.lyricsRepository.find({
-      where: { artist: In(artists) },
-      select: ['artist', 'songTitle'],
+      where: { catalogKey: In(wanted) },
+      select: ['catalogKey'],
     });
 
-    return new Set(existing.map((row) => `${row.artist}\u0000${row.songTitle}`));
+    return new Set(existing.map((row) => row.catalogKey as string));
   }
 
   /**
@@ -856,47 +928,89 @@ export class LyricsService {
   }
 
   /**
-   * Insert many lyrics in a single transaction. Used by the R2-87 import so a
-   * partial failure leaves no half-imported catalogue behind. Callers should
-   * run previewImportRow first so a bad row is reported with its line number
-   * instead of aborting the whole catalogue here.
+   * Import many lyrics in one transaction (R2-87, R4-079). Rows are matched
+   * on their catalogue key: a new key is inserted, a known key is updated
+   * when something changed and skipped when nothing did (or always, in
+   * create-only mode). Replaying a file therefore leaves the song count as
+   * it was, and duplicate keys within one batch collapse onto one row.
+   *
+   * Imports take an advisory lock, so two overlapping files run one after
+   * the other and the second sees the first's rows: one row per key.
+   * Every row is validated before the transaction starts.
    */
-  async bulkUpsert(items: CreateLyricsDto[], user?: User): Promise<Lyrics[]> {
+  async bulkUpsert(
+    items: CreateLyricsDto[],
+    user?: User,
+    mode: BulkUpsertMode = 'upsert',
+  ): Promise<BulkUpsertResult> {
+    const result: BulkUpsertResult = { inserted: 0, updated: 0, skipped: 0, rows: [] };
     if (!items || items.length === 0) {
-      return [];
+      return result;
     }
 
-    const saved = await this.dataSource.transaction(async (manager) => {
-      const repository = manager.getRepository(Lyrics);
-      const entities = items.map((item, index) => {
-        const errors = this.previewImportRow(item);
-        if (errors.length > 0) {
-          throw new BadRequestException(
-            `Item ${index + 1}: ${errors.map((e) => `${e.field} ${e.message}`).join('; ')}`,
-          );
-        }
-
-        const fields = { ...item };
-        delete fields.content;
-
-        return repository.create({
-          ...fields,
-          content: null,
-          lyricSnippet: LyricsService.deriveSnippet(item),
-          addedBy: user?.id ?? null,
-          decade: item.decade ? normalizeDecade(item.decade.toString()) : item.decade,
-          createdBy: user,
-        });
-      });
-
-      return repository.save(entities);
+    const normalized = items.map((item, index) => {
+      const errors = this.previewImportRow(item);
+      if (errors.length > 0) {
+        throw new BadRequestException(
+          `Item ${index + 1}: ${errors.map((e) => `${e.field} ${e.message}`).join('; ')}`,
+        );
+      }
+      return this.normalizeLyricFields(item);
     });
 
-    await this.clearCache();
+    await this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('lyrics-import', 0))",
+      );
+      const repository = manager.getRepository(Lyrics);
+      const keys = Array.from(new Set(normalized.map((f) => f.catalogKey as string)));
+      const existing = await repository.find({
+        where: { catalogKey: In(keys) },
+        order: { id: 'ASC' },
+      });
+      const byKey = new Map<string, Lyrics>();
+      for (const row of existing) {
+        if (!byKey.has(row.catalogKey as string)) byKey.set(row.catalogKey as string, row);
+      }
 
-    return saved;
+      for (const [index, fields] of normalized.entries()) {
+        const key = fields.catalogKey as string;
+        const current = byKey.get(key);
+        if (!current) {
+          const created = await repository.save(
+            repository.create({
+              ...fields,
+              addedBy: user?.id ?? null,
+              createdBy: user,
+            }),
+          );
+          byKey.set(key, created);
+          result.inserted++;
+          result.rows.push({ index, status: 'inserted', id: created.id });
+        } else if (mode === 'create-only' || !LyricsService.importChanges(current, fields)) {
+          result.skipped++;
+          result.rows.push({ index, status: 'skipped', id: current.id });
+        } else {
+          Object.assign(current, fields);
+          await repository.save(current);
+          result.updated++;
+          result.rows.push({ index, status: 'updated', id: current.id });
+        }
+      }
+    });
+
+    if (result.inserted > 0 || result.updated > 0) {
+      await this.clearCache();
+    }
+
+    return result;
   }
 
+  /**
+   * The one patch implementation (R4-078). Fields are normalised exactly as
+   * on create; validation runs before the entity is touched, so an invalid
+   * snippet leaves both the row and the cache unchanged.
+   */
   async update(
     id: number,
     updateLyricsDto: UpdateLyricsDto,
@@ -915,12 +1029,9 @@ export class LyricsService {
       throw new NotFoundException('Lyrics not found');
     }
 
-    Object.assign(lyrics, updateLyricsDto);
+    const fields = this.normalizeLyricFields(updateLyricsDto, lyrics);
+    Object.assign(lyrics, fields);
     lyrics.updatedAt = new Date();
-
-    if (updateLyricsDto.decade) {
-      lyrics.decade = normalizeDecade(updateLyricsDto.decade.toString());
-    }
 
     const updated = await this.lyricsRepository.save(lyrics);
 

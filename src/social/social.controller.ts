@@ -6,18 +6,19 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
 } from '@nestjs/common';
 import { GetUser } from '../auth/decorators/user.decorator';
 import { User } from '../users/entities/user.entity';
-import { SocialService } from './social.service';
+import { FriendListQuery, SocialService } from './social.service';
 
 @Controller()
 export class SocialController {
   constructor(private readonly social: SocialService) {}
 
   @Get('friends')
-  listFriends(@GetUser() user: User) {
-    return this.social.listFriends(user.id);
+  listFriends(@GetUser() user: User, @Query() query: FriendListQuery) {
+    return this.social.listFriends(user.id, query);
   }
 
   @Delete('friends/:id')
@@ -41,6 +42,11 @@ export class SocialController {
   @Post('matchmaking/queue')
   enqueue(@GetUser() user: User) {
     return this.social.enqueue(user.id);
+  }
+
+  @Get('matchmaking/queue')
+  queueStatus(@GetUser() user: User) {
+    return this.social.queueStatus(user.id);
   }
 
   @Delete('matchmaking/queue')
