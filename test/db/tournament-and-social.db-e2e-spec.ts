@@ -12,6 +12,7 @@ import { RealtimeEvent } from '../../src/realtime/realtime.events';
 import { SocialService } from '../../src/social/social.service';
 import { TournamentsService } from '../../src/tournaments/tournaments.service';
 import { User } from '../../src/users/entities/user.entity';
+import { truncateAll } from './db-app';
 
 describe('Tournament and social flows', () => {
   const schema = `social_test_${randomUUID().replaceAll('-', '')}`;
@@ -193,5 +194,54 @@ describe('Tournament and social flows', () => {
     expect(match.player.id).toBe(first);
     expect(match.playerTwoId).toBe(third);
     await expect(social.enqueue(second)).resolves.toEqual({ sessionId: null });
+  });
+
+  it('reuses identical tournament fixture identifiers across consecutive runs and preserves migration bookkeeping', async () => {
+    const migrationsTable = 'migrations';
+    const migrationsBefore = await runner.query(
+      `SELECT * FROM "${migrationsTable}" ORDER BY id`,
+    );
+    expect(migrationsBefore.length).toBeGreaterThan(0);
+
+    const runFixture = async () => {
+      const tournament = await tournaments.create(
+        'Weekend bracket',
+        8,
+        new Date(Date.now() + 60_000),
+      );
+      for (const userId of players.slice(0, 2)) {
+        await tournaments.register(tournament.id, userId);
+      }
+      await runner.query(
+        'UPDATE tournaments SET "startsAt" = now() WHERE id = $1',
+        [tournament.id],
+      );
+      await tournaments.processDue();
+      const bracket = await tournaments.bracket(tournament.id);
+      return {
+        tournamentId: tournament.id,
+        matchIds: bracket.matches.map((match) => match.id).sort(),
+        sessionIds: bracket.matches
+          .map((match) => match.sessionId)
+          .filter((id): id is string => Boolean(id))
+          .sort(),
+      };
+    };
+
+    const firstRun = await runFixture();
+    await truncateAll(db);
+
+    const migrationsAfter = await runner.query(
+      `SELECT * FROM "${migrationsTable}" ORDER BY id`,
+    );
+    expect(migrationsAfter).toEqual(migrationsBefore);
+
+    const secondRun = await runFixture();
+    expect(secondRun).toEqual(firstRun);
+
+    const migrationsFinal = await runner.query(
+      `SELECT * FROM "${migrationsTable}" ORDER BY id`,
+    );
+    expect(migrationsFinal).toEqual(migrationsBefore);
   });
 });

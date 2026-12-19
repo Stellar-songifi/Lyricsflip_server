@@ -66,6 +66,9 @@ if [ "$GREP_STATUS" -eq 0 ] && [ -n "$MATCHES" ]; then
   echo ""
   echo "$MATCHES"
   echo ""
+  echo "Offending files:"
+  printf '%s\n' "$MATCHES" | cut -d: -f1 | sort -u | sed 's/^/  - /'
+  echo ""
   echo "This usually means an edit replaced real content with a marker such as"
   echo "  'truncated N chars — edit only what you need near the top'"
   echo "  '… rest of file unchanged …'"
