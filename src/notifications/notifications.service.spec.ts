@@ -22,7 +22,7 @@ describe('NotificationsService', () => {
   };
   let realtimeRoomsService: { emitToUser: jest.Mock };
   let realtimePublisher: { publish: jest.Mock };
-  let pushService: { sendPush: jest.Mock };
+  let pushService: { send: jest.Mock };
 
   beforeEach(async () => {
     notificationRepository = {
@@ -32,7 +32,7 @@ describe('NotificationsService', () => {
     };
     realtimeRoomsService = { emitToUser: jest.fn() };
     realtimePublisher = { publish: jest.fn() };
-    pushService = { sendPush: jest.fn() };
+    pushService = { send: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -286,6 +286,62 @@ describe('NotificationsService', () => {
       expect(eventEmitter.emit).toHaveBeenCalledWith('user.leveled_up', expect.any(Object));
       expect(eventEmitter.emit).toHaveBeenCalledWith('user.completed_challenge', expect.any(Object));
       expect(eventEmitter.emit).toHaveBeenCalledWith('user.achievement_unlocked', expect.any(Object));
+    });
+  });
+
+  describe('push dispatch', () => {
+    it('should invoke the push sender once with the saved notification ID for a level-up fixture', async () => {
+      const savedNotification = {
+        id: 'notification-123',
+        userId: 'test-user',
+        type: 'level_up',
+        title: 'Level Up',
+        message: '🎉 You leveled up to Gossip Queen!',
+        data: { newLevel: 5, newTitle: 'Gossip Queen', xpGained: 100 },
+      };
+      notificationRepository.save.mockResolvedValueOnce(savedNotification);
+
+      await service['storeNotification']({
+        userId: 'test-user',
+        type: 'level_up',
+        title: 'Level Up',
+        message: '🎉 You leveled up to Gossip Queen!',
+        data: { newLevel: 5, newTitle: 'Gossip Queen', xpGained: 100 },
+      });
+
+      expect(notificationRepository.save).toHaveBeenCalledTimes(1);
+      expect(pushService.send).toHaveBeenCalledTimes(1);
+      expect(pushService.send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'test-user',
+          notificationId: 'notification-123',
+        }),
+      );
+    });
+
+    it('should persist an inbox-only event without a missing-method error', async () => {
+      const savedNotification = {
+        id: 'notification-456',
+        userId: 'test-user',
+        type: 'inbox_only',
+        title: 'Inbox',
+        message: 'Stored only in inbox',
+        data: {},
+      };
+      notificationRepository.save.mockResolvedValueOnce(savedNotification);
+
+      await expect(
+        service['storeNotification']({
+          userId: 'test-user',
+          type: 'inbox_only',
+          title: 'Inbox',
+          message: 'Stored only in inbox',
+          data: {},
+        }),
+      ).resolves.toBeDefined();
+
+      expect(notificationRepository.save).toHaveBeenCalledTimes(1);
+      expect(pushService.send).not.toHaveBeenCalled();
     });
   });
 }); 

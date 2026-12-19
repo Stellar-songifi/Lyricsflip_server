@@ -17,9 +17,25 @@ import {
 import { Notification } from './entities/notification.entity';
 import { RealtimeRoomsService } from '../realtime/realtime-rooms.service';
 import { PushService } from '../push/push.service';
+import { PushNotificationType } from '../push/interfaces/push-notification.interface';
 import { RealtimePublisher } from '../realtime/realtime.publisher';
 
 const RETENTION_DAYS = 90;
+
+/**
+ * Maps stored notification types to the push types supported by PushService.
+ * Types absent from this map are inbox-only and are never dispatched as push.
+ */
+const PUSH_TYPE_BY_NOTIFICATION_TYPE: Record<string, PushNotificationType> = {
+  level_up: 'level_up',
+  challenge_completed: 'challenge_completed',
+  achievement_unlocked: 'achievement_unlocked',
+  invitation: 'invitation',
+  match_found: 'match_found',
+  your_turn: 'your_turn',
+  wager_settled: 'wager_settled',
+  wager_refunded: 'wager_refunded',
+};
 
 export interface NotificationQueryOptions {
   page?: number;
@@ -132,9 +148,17 @@ export class NotificationsService {
 
     // Deliver a push notification when the app is closed. PushService enforces
     // per-type preferences and quiet hours, and prunes dead subscriptions.
+    const pushType = PUSH_TYPE_BY_NOTIFICATION_TYPE[type];
+    if (!pushType) {
+      this.logger.debug(
+        `Skipping push dispatch for inbox-only notification ${saved.id} of type ${type}`,
+      );
+      return saved;
+    }
+
     if (this.pushService) {
       try {
-        await this.pushService.sendToUser(notification.userId, type, {
+        await this.pushService.send(notification.userId, pushType, {
           title: this.pushTitleFor(type),
           body: notification.message,
           data: { type, notificationId: saved.id },

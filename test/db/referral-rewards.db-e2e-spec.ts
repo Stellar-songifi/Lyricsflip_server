@@ -100,4 +100,93 @@ describe('Referral reward persistence', () => {
     await service.awardEligibleReferrals();
     expect(await awards()).toEqual([]);
   });
+
+  it('produces the same reward whether verification happens before or after play', async () => {
+    const verifyFirstReferrer = randomUUID();
+    const verifyFirstReferred = randomUUID();
+    await runner.query(
+      'INSERT INTO users (id, "referredBy") VALUES ($1, NULL), ($2, $1)',
+      [verifyFirstReferrer, verifyFirstReferred],
+    );
+    await runner.query(
+      'UPDATE users SET "emailVerifiedAt" = now() WHERE id = $1',
+      [verifyFirstReferred],
+    );
+    for (let lyric = 1; lyric <= 10; lyric++) {
+      await recordReferralRound(db.manager, {
+        userId: verifyFirstReferred,
+        roundId: randomUUID(),
+        lyricId: lyric,
+        correctInTime: true,
+        elapsedMs: 2000,
+        snippet: 'The quick brown fox jumps over the lazy dog in the field',
+      });
+    }
+    await service.awardEligibleReferrals();
+
+    await verify();
+    for (let lyric = 1; lyric <= 10; lyric++) await play(lyric);
+    await service.awardEligibleReferrals();
+
+    const rows = await awards();
+    expect(rows).toHaveLength(2);
+    expect(rows).toEqual(
+      expect.arrayContaining([
+        { referredId, referrerId },
+        { referredId: verifyFirstReferred, referrerId: verifyFirstReferrer },
+      ]),
+    );
+  });
+
+  it('skips unchanged awarded accounts on the next tick', async () => {
+    await verify();
+    for (let lyric = 1; lyric <= 10; lyric++) await play(lyric);
+    await service.awardEligibleReferrals();
+    expect(await awards()).toEqual([{ referredId, referrerId }]);
+
+    const querySpy = jest.spyOn(db.manager, 'query');
+    await service.awardEligibleReferrals();
+    const candidateQueries = querySpy.mock.calls.filter(([sql]) =>
+      String(sql).includes('referral_rewards'),
+    );
+    expect(candidateQueries.length).toBeGreaterThan(0);
+    querySpy.mockRestore();
+
+    expect(await awards()).toEqual([{ referredId, referrerId }]);
+  });
+
+  it('benchmarks the candidate query with many settled referrals', async () => {
+    const settledCount = 200;
+    const settledReferrers: string[] = [];
+    const settledReferred: string[] = [];
+    for (let i = 0; i < settledCount; i++) {
+      const referrer = randomUUID();
+      const referred = randomUUID();
+      settledReferrers.push(referrer);
+      settledReferred.push(referred);
+      await runner.query(
+        'INSERT INTO users (id, "referredBy", "emailVerifiedAt") VALUES ($1, NULL, now()), ($2, $1, now())',
+        [referrer, referred],
+      );
+    }
+    await runner.query(
+      `INSERT INTO referral_rewards ("referredId", "referrerId")
+       SELECT unnest($1::uuid[]), unnest($2::uuid[])`,
+      [settledReferred, settledReferrers],
+    );
+
+    await verify();
+    for (let lyric = 1; lyric <= 10; lyric++) await play(lyric);
+
+    const startedAt = Date.now();
+    await service.awardEligibleReferrals();
+    const elapsedMs = Date.now() - startedAt;
+
+    const rows = await awards();
+    expect(rows).toHaveLength(settledCount + 1);
+    expect(rows).toEqual(
+      expect.arrayContaining([{ referredId, referrerId }]),
+    );
+    expect(elapsedMs).toBeLessThan(5000);
+  });
 });

@@ -50,6 +50,16 @@ export class WebPushSubscriptionDto {
 
 export class CreatePushSubscriptionDto {
   @ApiPropertyOptional({
+    description:
+      'Stable client-generated device identifier used to deduplicate registrations across instances and restarts.',
+    example: 'device-9f1c2b7e-4a3d-4c8e-9b2a-1f0e6d5c4b3a',
+  })
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  deviceId?: string;
+
+  @ApiPropertyOptional({
     description: 'Web Push (VAPID) subscription details.',
     type: () => WebPushSubscriptionDto,
   })
