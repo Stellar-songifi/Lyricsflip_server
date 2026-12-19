@@ -241,9 +241,20 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Unauthorized.', type: ErrorResponseDto })
   @ApiResponse({ status: 403, description: 'Forbidden.', type: ErrorResponseDto })
   @ApiResponse({ status: 404, description: 'Lyric not found.', type: ErrorResponseDto })
+  @ApiQuery({
+    name: 'confirmSourceWithdrawal',
+    required: false,
+    type: Boolean,
+    description:
+      'Required to restore a lyric that was withdrawn with its whole source (R4-081). Without it such a restore returns 409.',
+  })
+  @ApiResponse({ status: 409, description: 'Already active, or withdrawn with its source and not confirmed.', type: ErrorResponseDto })
   @Audited({ action: 'admin.lyric.restore', targetType: 'lyric' })
-  restoreLyric(@Param('id', ParseIntPipe) id: number) {
-    return this.adminService.restoreLyric(id);
+  restoreLyric(
+    @Param('id', ParseIntPipe) id: number,
+    @Query('confirmSourceWithdrawal') confirmSourceWithdrawal?: string,
+  ) {
+    return this.adminService.restoreLyric(id, confirmSourceWithdrawal === 'true');
   }
 
   @Delete('lyrics/:id')

@@ -11,6 +11,7 @@ import { MockTokenService } from '../tokens/services/mock-token.service';
 import { UsersService } from '../users/users.service';
 import { LyricsService } from '../lyrics/lyrics.service';
 import { CreateLyricDto } from '../lyrics/dto/create-lyric.dto';
+import { CreateLyricsDto } from '../lyrics/dto/create-lyrics.dto';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import {
@@ -317,12 +318,12 @@ export class AdminService {
     return this.lyricsService.remove(id);
   }
 
-  async restoreLyric(id: number) {
+  async restoreLyric(id: number, confirmSourceWithdrawal = false) {
     const lyric = await this.lyricsService.findOneIncludingInactive(id);
     if (lyric.isActive) {
       throw new ConflictException(`Lyric with id ${id} is already active`);
     }
-    return this.lyricsService.restore(id);
+    return this.lyricsService.restore(id, { confirmSourceWithdrawal });
   }
 
   async importLyrics(
@@ -362,8 +363,9 @@ export class AdminService {
         report.rows.push({
           row: line,
           status: 'error',
+          // Field-specific diagnostics (R4-080).
           errors: validationErrors.flatMap((e) =>
-            Object.values(e.constraints ?? {}),
+            Object.values(e.constraints ?? {}).map((m) => `${e.property}: ${m}`),
           ),
         });
         continue;
@@ -383,6 +385,23 @@ export class AdminService {
         continue;
       }
       seen.set(key, line);
+
+      // R4-080: run the same normalizers bulkUpsert uses, so a row it would
+      // reject is reported here with its line number instead of aborting
+      // the whole catalogue's transaction.
+      const normalizerErrors = this.lyricsService.previewImportRow(
+        dto as unknown as CreateLyricsDto,
+      );
+      if (normalizerErrors.length > 0) {
+        report.errors++;
+        report.rows.push({
+          row: line,
+          status: 'error',
+          errors: normalizerErrors.map((e) => `${e.field}: ${e.message}`),
+        });
+        continue;
+      }
+
       valid.push({ line, dto });
     }
 
