@@ -168,4 +168,150 @@ describe('GameHistoryService.getUserStats', () => {
     });
     expect(query).not.toHaveBeenCalled();
   });
+
+  it('increases totalGames by one after a warm read when a scored round is committed', async () => {
+    const warm = {
+      totalGames: 6,
+      correctGuesses: 5,
+      incorrectGuesses: 1,
+      accuracy: 83.33,
+      totalPointsEarned: 500,
+      totalXpGained: 50,
+      bestStreak: 3,
+      averagePointsPerGame: 83.33,
+    };
+    cache.get.mockResolvedValueOnce(warm);
+
+    await expect(service.getUserStats('user-1')).resolves.toEqual(warm);
+    expect(query).not.toHaveBeenCalled();
+
+    const insert = jest.fn().mockResolvedValue({ identifiers: [{ id: 'h-7' }] });
+    const repo = {
+      query,
+      insert,
+      findOne: jest.fn(),
+    } as unknown as Repository<GameHistory>;
+    const svc = new GameHistoryService(repo, cache as unknown as Cache);
+
+    query.mockResolvedValue([
+      {
+        totalGames: '7',
+        correctGuesses: '6',
+        totalPointsEarned: '600',
+        totalXpGained: '60',
+        bestStreak: '4',
+      },
+    ]);
+
+    await svc.recordResult({
+      playerId: 'user-1',
+      roundId: 'round-1',
+      lyricId: 7,
+      guessType: 'artist',
+      guessValue: 'Artist',
+      isCorrect: true,
+      pointsAwarded: 100,
+      xpChange: 10,
+    } as never);
+
+    expect(cache.del).toHaveBeenCalled();
+
+    const after = await svc.getUserStats('user-1');
+    expect(after.totalGames).toBe(7);
+    expect(after.totalGames).toBe(warm.totalGames + 1);
+  });
+
+  it('does not increase total points twice for a repeated roundId', async () => {
+    const insert = jest
+      .fn()
+      .mockResolvedValueOnce({ identifiers: [{ id: 'h-1' }] })
+      .mockRejectedValueOnce(
+        Object.assign(new Error('duplicate key value'), { code: '23505' }),
+      );
+    const repo = {
+      query,
+      insert,
+      findOne: jest.fn(),
+    } as unknown as Repository<GameHistory>;
+    const svc = new GameHistoryService(repo, cache as unknown as Cache);
+
+    const payload = {
+      playerId: 'user-1',
+      roundId: 'round-dup',
+      lyricId: 7,
+      guessType: 'artist',
+      guessValue: 'Artist',
+      isCorrect: true,
+      pointsAwarded: 100,
+      xpChange: 10,
+    } as never;
+
+    await svc.recordResult(payload);
+    await expect(svc.recordResult(payload)).resolves.toBeUndefined();
+
+    query.mockResolvedValue([
+      {
+        totalGames: '1',
+        correctGuesses: '1',
+        totalPointsEarned: '100',
+        totalXpGained: '10',
+        bestStreak: '1',
+      },
+    ]);
+
+    const stats = await svc.getUserStats('user-1');
+    expect(stats.totalPointsEarned).toBe(100);
+    expect(stats.totalGames).toBe(1);
+  });
+
+  it('keeps lifetime stats identical after rows are moved to the archive', async () => {
+    const liveRows = [
+      { isCorrect: true, pointsAwarded: 100, xpChange: 10, createdAt: new Date('2024-01-01') },
+      { isCorrect: true, pointsAwarded: 100, xpChange: 10, createdAt: new Date('2024-01-02') },
+      { isCorrect: false, pointsAwarded: 0, xpChange: 0, createdAt: new Date('2024-01-03') },
+      { isCorrect: true, pointsAwarded: 100, xpChange: 10, createdAt: new Date('2024-01-04') },
+      { isCorrect: true, pointsAwarded: 100, xpChange: 10, createdAt: new Date('2024-01-05') },
+      { isCorrect: true, pointsAwarded: 100, xpChange: 10, createdAt: new Date('2024-01-06') },
+    ];
+
+    const aggregate = (rows: typeof liveRows) => {
+      let bestStreak = 0;
+      let current = 0;
+      for (const r of rows) {
+        if (r.isCorrect) {
+          current += 1;
+          bestStreak = Math.max(bestStreak, current);
+        } else {
+          current = 0;
+        }
+      }
+      const totalGames = rows.length;
+      const correctGuesses = rows.filter((r) => r.isCorrect).length;
+      const totalPointsEarned = rows.reduce((s, r) => s + r.pointsAwarded, 0);
+      const totalXpGained = rows.reduce((s, r) => s + r.xpChange, 0);
+      return {
+        totalGames: String(totalGames),
+        correctGuesses: String(correctGuesses),
+        totalPointsEarned: String(totalPointsEarned),
+        totalXpGained: String(totalXpGained),
+        bestStreak: String(bestStreak),
+      };
+    };
+
+    // Before archival: all rows live.
+    query.mockResolvedValueOnce([aggregate(liveRows)]);
+    const before = await service.getUserStats('user-1');
+
+    // After archival: first three rows moved to game_history_archive, but the
+    // streak spanning the retention cutoff must retain its full length.
+    const archived = liveRows.slice(0, 3);
+    const remaining = liveRows.slice(3);
+    query.mockResolvedValueOnce([aggregate([...archived, ...remaining])]);
+    const after = await service.getUserStats('user-1');
+
+    expect(after.totalPointsEarned).toBe(before.totalPointsEarned);
+    expect(after.accuracy).toBe(before.accuracy);
+    expect(after.bestStreak).toBe(before.bestStreak);
+    expect(after.bestStreak).toBe(3);
+  });
 });

@@ -73,6 +73,11 @@ export class GameHistory {
   @Column({ type: 'int', nullable: true })
   wagerAmount: number;
 
+  // Unique round reference (idempotency key tying history to a committed round)
+  @Column({ type: 'uuid', nullable: true, unique: true })
+  @Index({ unique: true })
+  roundId: string | null;
+
   // When the guess was made
   @CreateDateColumn({ type: 'timestamptz' })
   @Index()
