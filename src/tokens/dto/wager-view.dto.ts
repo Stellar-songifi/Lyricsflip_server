@@ -36,4 +36,11 @@ export class WagerViewDto {
   claimDeadlineLedger: number | null;
   @ApiProperty({ type: String, format: 'date-time', nullable: true })
   stakeDeadline: Date | null;
+  @ApiProperty({
+    type: WagerAmountDto,
+    nullable: true,
+    description:
+      "The requesting caller's outstanding refund amount that has not yet been claimed. Null when the caller has no remaining claim (e.g. already claimed or no refund is due).",
+  })
+  remainingClaim: WagerAmountDto | null;
 }
