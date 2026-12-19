@@ -130,8 +130,10 @@ export const envValidationSchema = Joi.object({
   INVITATION_TTL_MINUTES: Joi.number().integer().min(1).default(30),
   SEED_ADMIN_EMAIL: Joi.string().email().optional(),
   SEED_ADMIN_PASSWORD: Joi.string().optional(),
-  // Opt-in: when 'true', `npm run seed` also inserts the load-test lyric set.
-  LOAD_SEED_LYRICS: Joi.string().valid('true', 'false').default('false'),
+  // Opt-in: when positive, `npm run seed` also inserts the load-test user and
+  // lyric sets. Both counts are nonnegative integers; 0 disables the set.
+  LOAD_SEED_USERS: Joi.number().integer().min(0).default(0),
+  LOAD_SEED_LYRICS: Joi.number().integer().min(0).default(0),
 
   // Database (src/config/database.config.ts). Either DATABASE_URL, which
   // takes precedence, or the discrete DB_* variables.

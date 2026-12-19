@@ -137,4 +137,80 @@ describe('Seed Script', () => {
       }),
     );
   });
+
+  describe('load fixture counts', () => {
+    const originalEnv = process.env;
+
+    beforeEach(() => {
+      process.env = { ...originalEnv };
+      delete process.env.LOAD_SEED_USERS;
+      delete process.env.LOAD_SEED_LYRICS;
+    });
+
+    afterAll(() => {
+      process.env = originalEnv;
+    });
+
+    it('inserts the requested synthetic users for a users-only configuration', async () => {
+      process.env.LOAD_SEED_USERS = '3';
+      process.env.LOAD_SEED_LYRICS = '0';
+
+      (mockUserRepo.findOne as jest.Mock).mockResolvedValue(null);
+      (mockLyricsRepo.findOne as jest.Mock).mockResolvedValue(null);
+
+      const { bootstrap }: any = await import('./seed');
+      await bootstrap();
+
+      const createdEmails = (mockUserRepo.create as jest.Mock).mock.calls
+        .map(([entity]) => entity.email)
+        .filter((email: string) => email !== 'admin@lyricflip.local');
+
+      expect(createdEmails).toHaveLength(3);
+      expect(mockUserRepo.save).toHaveBeenCalledTimes(4);
+    });
+
+    it('validates and inserts the requested synthetic lyrics for a lyrics-only configuration', async () => {
+      process.env.LOAD_SEED_USERS = '0';
+      process.env.LOAD_SEED_LYRICS = '2';
+
+      (mockUserRepo.findOne as jest.Mock).mockResolvedValueOnce(null);
+      (mockLyricsRepo.findOne as jest.Mock).mockResolvedValue(null);
+
+      const { bootstrap }: any = await import('./seed');
+      await bootstrap();
+
+      const savedLyrics = (mockLyricsRepo.save as jest.Mock).mock.calls.map(
+        ([entity]) => entity,
+      );
+      const seededLyrics = savedLyrics.filter((entity) => entity.source === 'seed');
+      const syntheticLyrics = savedLyrics.filter(
+        (entity) => entity.source !== 'seed' && entity.source !== undefined,
+      );
+
+      expect(syntheticLyrics).toHaveLength(2);
+      expect(seededLyrics.length).toBeGreaterThan(0);
+    });
+
+    it.each(['-1', '1.5', 'abc', ''])(
+      'rejects invalid LOAD_SEED_USERS value %p',
+      async (value) => {
+        process.env.LOAD_SEED_USERS = value;
+        process.env.LOAD_SEED_LYRICS = '0';
+
+        const { bootstrap }: any = await import('./seed');
+        await expect(bootstrap()).rejects.toThrow();
+      },
+    );
+
+    it.each(['-1', '1.5', 'abc', ''])(
+      'rejects invalid LOAD_SEED_LYRICS value %p',
+      async (value) => {
+        process.env.LOAD_SEED_USERS = '0';
+        process.env.LOAD_SEED_LYRICS = value;
+
+        const { bootstrap }: any = await import('./seed');
+        await expect(bootstrap()).rejects.toThrow();
+      },
+    );
+  });
 });

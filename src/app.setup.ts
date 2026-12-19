@@ -67,13 +67,32 @@ export function configureApp(app: INestApplication): void {
   // User.passwordHash and User.email are stripped from every response.
   app.useGlobalInterceptors(new ClassSerializerInterceptor(app.get(Reflector)));
 
-  // Explicit body size limits. Requests exceeding these receive 413.
+  // Single body-parser registration point for the whole app (main.ts and the
+  // e2e tests both call configureApp, so precedence is identical everywhere).
+  //
+  // Precedence for each parser:
+  //   1. Parser-specific variable (HTTP_JSON_BODY_LIMIT / HTTP_URLENCODED_BODY_LIMIT)
+  //   2. Shared fallback HTTP_BODY_LIMIT
+  //   3. Built-in default '100kb'
+  //
+  // Requests at or below the resolved limit are accepted; requests above it
+  // are rejected by express with HTTP 413 Payload Too Large.
   // Multipart uploads are not handled here; see [R2-27].
-  app.use(json({ limit: getBodyLimit('JSON_BODY_LIMIT', '100kb') }));
+  app.use(
+    json({
+      limit: getBodyLimit(
+        'HTTP_JSON_BODY_LIMIT',
+        getBodyLimit('HTTP_BODY_LIMIT', '100kb'),
+      ),
+    }),
+  );
   app.use(
     urlencoded({
       extended: true,
-      limit: getBodyLimit('URLENCODED_BODY_LIMIT', '100kb'),
+      limit: getBodyLimit(
+        'HTTP_URLENCODED_BODY_LIMIT',
+        getBodyLimit('HTTP_BODY_LIMIT', '100kb'),
+      ),
     }),
   );
 
@@ -87,6 +106,9 @@ export function configureApp(app: INestApplication): void {
 
 /**
  * Resolves a body limit from the environment, falling back to a default.
+ *
+ * Empty/whitespace-only values are treated as unset so that a blank
+ * HTTP_JSON_BODY_LIMIT still falls through to HTTP_BODY_LIMIT.
  */
 export function getBodyLimit(envVar: string, fallback: string): string {
   const value = runtimeEnv()[envVar]?.trim();
