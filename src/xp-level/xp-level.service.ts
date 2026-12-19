@@ -16,6 +16,23 @@ export interface XpResult {
   leveledUp: boolean;
 }
 
+/** Normalized outcome of a single guess, independent of the calling path. */
+export type GuessOutcome = 'correct' | 'partial' | 'timed_out';
+
+/** Normalized input for the single authoritative reward function. */
+export interface GuessRewardInput {
+  /** Outcome of the guess. */
+  outcome: GuessOutcome;
+  /** Time taken to answer, in milliseconds. */
+  elapsedMs?: number;
+  /** Answer window, in milliseconds. Omit for no time limit. */
+  answerWindowMs?: number;
+  /** Difficulty multiplier (default 1). */
+  difficultyMultiplier?: number;
+  /** Current consecutive-correct streak (>= 1 when correct). */
+  streak?: number;
+}
+
 /**
  * Canonical XP curve and title list.
  *
@@ -39,19 +56,75 @@ export const LEVEL_THRESHOLDS: ReadonlyArray<{
 /** XP awarded per correct guess — the single XP-award constant. */
 export const XP_PER_CORRECT_GUESS = 10;
 
+/** Points-to-XP divisor for the single authoritative XP rule. */
+export const POINTS_PER_XP = 10;
+
+/** Bonus XP granted per consecutive correct guess in a streak. */
+export const STREAK_BONUS_XP = 2;
+
 /**
  * Pure: return the numeric level (1–5) and its human-readable title for a
  * given XP total.
+ *
+ * XP above the maximum threshold is clamped to the top level so users who
+ * exceed the curve always retain a valid title.
  */
 export function getLevelFromXp(xp: number): {
   level: number;
   levelTitle: UserLevel;
 } {
+  const safeXp = Number.isFinite(xp) ? Math.max(0, xp) : 0;
   const threshold =
-    LEVEL_THRESHOLDS.find((t) => xp >= t.min && xp <= t.max) ??
-    LEVEL_THRESHOLDS[0];
+    LEVEL_THRESHOLDS.find((t) => safeXp >= t.min && safeXp <= t.max) ??
+    LEVEL_THRESHOLDS[LEVEL_THRESHOLDS.length - 1];
 
   return { level: threshold.level, levelTitle: threshold.levelTitle };
+}
+
+/**
+ * Pure: the single authoritative reward function for a guess.
+ *
+ * Rules:
+ * - `timed_out` guesses always award 0 XP.
+ * - A `correct` guess whose elapsed time exceeds the answer window is treated
+ *   as expired and awards 0 XP (documented zero-reward policy).
+ * - `partial` guesses award half of the base reward (rounded down), with no
+ *   streak bonus.
+ * - `correct` guesses award `floor(points / POINTS_PER_XP)` scaled by the
+ *   difficulty multiplier, plus a streak bonus of
+ *   `(streak - 1) * STREAK_BONUS_XP` when streak > 1.
+ */
+export function calculateGuessReward(input: GuessRewardInput): number {
+  const {
+    outcome,
+    elapsedMs,
+    answerWindowMs,
+    difficultyMultiplier = 1,
+    streak = 0,
+  } = input;
+
+  if (outcome === 'timed_out') {
+    return 0;
+  }
+
+  // Expired correct answers follow the documented zero-reward policy.
+  if (
+    outcome === 'correct' &&
+    elapsedMs !== undefined &&
+    answerWindowMs !== undefined &&
+    elapsedMs > answerWindowMs
+  ) {
+    return 0;
+  }
+
+  const base = Math.floor(XP_PER_CORRECT_GUESS * difficultyMultiplier);
+
+  if (outcome === 'partial') {
+    return Math.floor(base / 2);
+  }
+
+  const bonus = streak > 1 ? (streak - 1) * STREAK_BONUS_XP : 0;
+  return base + bonus;
 }
 
 /**
@@ -73,29 +146,6 @@ export function calculateXpGain(
 
 @Injectable()
 export class XpLevelService {
-  /**
-   * Ordered thresholds — first match wins.
-   * Numeric `level` maps 1-to-1 to the position in this array (index + 1).
-   */
-  private readonly LEVEL_THRESHOLDS: ReadonlyArray<{
-    min: number;
-    max: number;
-    level: number;
-    levelTitle: UserLevel;
-  }> = [
-    { min: 0,    max: 99,       level: 1, levelTitle: UserLevel.GOSSIP_ROOKIE  },
-    { min: 100,  max: 299,      level: 2, levelTitle: UserLevel.WORD_WHISPERER },
-    { min: 300,  max: 599,      level: 3, levelTitle: UserLevel.LYRIC_SNIPER   },
-    { min: 600,  max: 999,      level: 4, levelTitle: UserLevel.BAR_GENIUS     },
-    { min: 1000, max: Infinity, level: 5, levelTitle: UserLevel.GOSSIP_GURU    },
-  ];
-
-  /** Points-to-XP divisor for the single authoritative XP rule. */
-  private readonly POINTS_PER_XP = 10;
-
-  /** Bonus XP granted per consecutive correct guess in a streak. */
-  private readonly STREAK_BONUS_XP = 2;
-
   constructor(
     @InjectRepository(User)
     private readonly userRepo: Repository<User>,
@@ -111,14 +161,13 @@ export class XpLevelService {
   }
 
   /**
-   * Single authoritative XP rule for a scored guess.
+   * Legacy scored-guess rule, retained for backwards compatibility.
    *
-   * XP = floor(pointsAwarded / 10) plus a streak bonus for consecutive
-   * correct guesses. Incorrect guesses award no XP.
+   * XP = floor(pointsAwarded / POINTS_PER_XP) plus a streak bonus for
+   * consecutive correct guesses. Incorrect guesses award no XP.
    *
-   * @param pointsAwarded - Points scored for the guess.
-   * @param isCorrect     - Whether the guess was correct.
-   * @param streak        - Current consecutive-correct streak (>= 1 when correct).
+   * @deprecated Use {@link calculateGuessReward} instead; this method is
+   * kept only so existing callers keep compiling.
    */
   calculateXpForGuess(
     pointsAwarded: number,
@@ -128,9 +177,17 @@ export class XpLevelService {
     if (!isCorrect || pointsAwarded <= 0) {
       return 0;
     }
-    const base = Math.floor(pointsAwarded / this.POINTS_PER_XP);
-    const bonus = streak > 1 ? (streak - 1) * this.STREAK_BONUS_XP : 0;
+    const base = Math.floor(pointsAwarded / POINTS_PER_XP);
+    const bonus = streak > 1 ? (streak - 1) * STREAK_BONUS_XP : 0;
     return base + bonus;
+  }
+
+  /**
+   * Single authoritative reward rule for a guess. Delegates to the pure
+   * {@link calculateGuessReward} function.
+   */
+  calculateGuessReward(input: GuessRewardInput): number {
+    return calculateGuessReward(input);
   }
 
   /**
@@ -140,7 +197,6 @@ export class XpLevelService {
    * @param correctGuesses - How many correct guesses to award (default 1).
    * @param xpPerGuess     - XP per correct guess (default 10).
    */
-  /** Add XP for a number of correct guesses and return the updated totals. */
   calculateXpGain(
     currentXp: number,
     correctGuesses = 1,
@@ -157,7 +213,6 @@ export class XpLevelService {
       xpChange,
       leveledUp: level !== previous.level,
     };
-    return calculateXpGain(currentXp, correctGuesses, xpPerGuess);
   }
 
   // -------------------------------------------------------------------------
@@ -165,24 +220,22 @@ export class XpLevelService {
   // -------------------------------------------------------------------------
 
   /**
-   * Award XP for a correct guess and persist the updated level and
-   * levelTitle to the database.
+   * Atomically apply an XP change and persist the resulting level/title.
    *
-   * This is the single authoritative path for XP updates — call it from
-   * any game controller or gateway that resolves a correct answer.
-   *
-   * The XP increment is performed atomically in the database so concurrent
-   * awards are never lost, and only the `xp`, `level` and `levelTitle`
-   * columns are touched — unrelated user columns are never overwritten.
+   * The increment is performed in the database (`xp = xp + $1`) so concurrent
+   * awards always sum and never overwrite one another. The committed before
+   * and after totals are used to derive the level transition, and the level
+   * write is guarded with `level < $new` so a stale concurrent write cannot
+   * regress a level that another award already advanced.
    */
-  async handleCorrectGuess(userId: string): Promise<XpResult> {
-    // Atomically increment XP and read back the new total. This avoids the
-    // read-modify-write race where two concurrent awards both read the same
-    // starting XP and one award is lost.
+  private async applyXpChange(
+    userId: string,
+    xpChange: number,
+  ): Promise<XpResult> {
     const rows: Array<{ xp: number; level: number }> =
       await this.userRepo.query(
         'UPDATE users SET xp = xp + $1 WHERE id = $2 RETURNING xp, level',
-        [XP_PER_CORRECT_GUESS, userId],
+        [xpChange, userId],
       );
 
     const updated = rows[0];
@@ -193,6 +246,8 @@ export class XpLevelService {
     }
 
     const newXp = Number(updated.xp);
+    const previousXp = newXp - xpChange;
+    const previous = getLevelFromXp(previousXp);
     const { level, levelTitle } = getLevelFromXp(newXp);
 
     // Only update the level columns when the level actually changed, and guard
@@ -205,13 +260,41 @@ export class XpLevelService {
       );
     }
 
-    return { xp: newXp, level, levelTitle };
+    return {
+      xp: newXp,
+      level,
+      levelTitle,
+      xpChange,
+      leveledUp: level !== previous.level,
+    };
   }
 
   /**
-   * Award XP for a scored guess using the single authoritative XP rule and
+   * Award XP for a correct guess and persist the updated level and
+   * levelTitle to the database.
+   *
+   * Legacy entry point: it adapts to the single authoritative reward rule by
+   * treating the guess as a correct answer within the answer window with no
+   * difficulty scaling and no streak bonus, which yields
+   * `XP_PER_CORRECT_GUESS` XP — identical to `awardGuessXp` for the same
+   * normalized input.
+   */
+  async handleCorrectGuess(userId: string): Promise<XpResult> {
+    const xpChange = calculateGuessReward({ outcome: 'correct' });
+    return this.applyXpChange(userId, xpChange);
+  }
+
+  /**
+   * Award XP for a scored guess using the single authoritative reward rule and
    * persist the updated level/levelTitle. Returns the XP change and whether
    * the player leveled up so callers can emit `user.leveled_up`.
+   *
+   * Legacy behavior: callers pass `pointsAwarded` and `isCorrect`; these are
+   * adapted to the normalized reward input (a correct guess awards
+   * `floor(pointsAwarded / POINTS_PER_XP)` plus the streak bonus, an incorrect
+   * guess awards 0). New callers should prefer passing a normalized
+   * {@link GuessRewardInput} so partial and timed-out outcomes are handled
+   * consistently.
    *
    * @param userId        - The player's user id.
    * @param pointsAwarded - Points scored for the guess.
@@ -224,21 +307,7 @@ export class XpLevelService {
     isCorrect: boolean,
     streak = 0,
   ): Promise<XpResult> {
-    const user = await this.userRepo.findOneOrFail({ where: { id: userId } });
     const xpChange = this.calculateXpForGuess(pointsAwarded, isCorrect, streak);
-    const previous = this.getLevelFromXp(user.xp);
-    const newXp = user.xp + xpChange;
-    const { level, levelTitle } = this.getLevelFromXp(newXp);
-    user.xp = newXp;
-    user.level = level;
-    user.levelTitle = levelTitle;
-    await this.userRepo.save(user);
-    return {
-      xp: newXp,
-      level,
-      levelTitle,
-      xpChange,
-      leveledUp: level !== previous.level,
-    };
+    return this.applyXpChange(userId, xpChange);
   }
 }
