@@ -45,10 +45,15 @@ export class SocialController {
   enqueue(
     @GetUser() user: User,
     @Headers('idempotency-key') idempotencyKey?: string,
-    @Body() body?: { operationId?: string },
+    @Body() body?: { operationId?: string; category?: string },
   ) {
     // R4-065: the client sends the same key on every retry of one join.
-    return this.social.enqueue(user.id, idempotencyKey || body?.operationId);
+    // R4-066: optional category ("Rock", "Hip Hop", ...); omit for any.
+    return this.social.enqueue(
+      user.id,
+      idempotencyKey || body?.operationId,
+      body?.category,
+    );
   }
 
   @Get('matchmaking/queue')

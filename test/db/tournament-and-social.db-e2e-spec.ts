@@ -9,6 +9,7 @@ import { Lyrics } from '../../src/lyrics/entities/lyrics.entity';
 import { CreateTournamentsAndSocialQueue1794300000005 } from '../../src/migrations/1794300000005-CreateTournamentsAndSocialQueue';
 import { AddTournamentMatchFinishReason1795100000001 } from '../../src/migrations/1795100000001-AddTournamentMatchFinishReason';
 import { QuickMatchOperationsAndBracketRevisions1795100000003 } from '../../src/migrations/1795100000003-QuickMatchOperationsAndBracketRevisions';
+import { InboxQueueStateAndSchedulerDueTime1795100000004 } from '../../src/migrations/1795100000004-InboxQueueStateAndSchedulerDueTime';
 import { UserBlock } from '../../src/moderation/user-block.entity';
 import { RealtimeEvent } from '../../src/realtime/realtime.events';
 import { SocialService } from '../../src/social/social.service';
@@ -44,6 +45,7 @@ describe('Tournament and social flows', () => {
     await new CreateTournamentsAndSocialQueue1794300000005().up(runner);
     await new AddTournamentMatchFinishReason1795100000001().up(runner);
     await new QuickMatchOperationsAndBracketRevisions1795100000003().up(runner);
+    await new InboxQueueStateAndSchedulerDueTime1795100000004().up(runner);
     events = new EventEmitter2();
     tournaments = new TournamentsService(db, events);
     social = new SocialService(db, events);
@@ -206,7 +208,8 @@ describe('Tournament and social flows', () => {
     expect(first.expiresAt).toBeTruthy();
     const again = await social.enqueue(lone);
     expect(again.expiresAt).toBe(first.expiresAt);
-    await expect(social.queueStatus(lone)).resolves.toEqual({
+    await expect(social.queueStatus(lone)).resolves.toMatchObject({
+      state: 'waiting',
       queued: true,
       expiresAt: first.expiresAt,
     });
@@ -221,7 +224,8 @@ describe('Tournament and social flows', () => {
       [lone],
     );
     expect(rows).toHaveLength(0);
-    await expect(social.queueStatus(lone)).resolves.toEqual({
+    await expect(social.queueStatus(lone)).resolves.toMatchObject({
+      state: 'expired',
       queued: false,
       expiresAt: null,
     });
@@ -282,5 +286,37 @@ describe('Tournament and social flows', () => {
     await expect(social.enqueue(c, 'op-c')).resolves.toMatchObject({ sessionId: null });
     const queued = await db.query('SELECT "userId" FROM quick_match_queue');
     expect(queued.map((r: { userId: string }) => r.userId)).toEqual([c]);
+  });
+
+  it('reports the session to a player reconnecting after pairing, without re-queueing (R4-064)', async () => {
+    const [, , , a, b] = players;
+    await db.query('DELETE FROM quick_match_queue');
+    await db.query('DELETE FROM quick_match_pairings');
+    await social.enqueue(a);
+    const { sessionId } = await social.enqueue(b);
+    expect(sessionId).toBeTruthy();
+
+    await expect(social.queueStatus(a)).resolves.toEqual({
+      state: 'matched',
+      queued: false,
+      sessionId,
+      expiresAt: null,
+    });
+    await social.queueStatus(a);
+    const queued = await db.query('SELECT 1 FROM quick_match_queue');
+    expect(queued).toHaveLength(0);
+  });
+
+  it('pairs compatible categories and keeps an incompatible earlier entry in place (R4-066)', async () => {
+    const [, , , a, b, c] = players;
+    await db.query('DELETE FROM quick_match_queue');
+    await expect(social.enqueue(a, undefined, 'Pop')).resolves.toMatchObject({ sessionId: null });
+    await expect(social.enqueue(b, undefined, 'rock')).resolves.toMatchObject({ sessionId: null });
+    const { sessionId } = await social.enqueue(c, undefined, 'Rock');
+    expect(sessionId).toBeTruthy();
+    const session = await db.getRepository(GameSession).findOneByOrFail({ id: sessionId! });
+    expect(session.category).toBe('Rock');
+    const queued = await db.query('SELECT "userId" FROM quick_match_queue');
+    expect(queued.map((r: { userId: string }) => r.userId)).toEqual([a]);
   });
 });

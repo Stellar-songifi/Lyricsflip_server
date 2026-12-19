@@ -43,6 +43,20 @@ export const CONTENT_WAIT_MS = 10 * 60_000;
 export const MAX_NOTIFY_ATTEMPTS = 5;
 
 /**
+ * R4-071: the scheduler only loads tournaments whose next actionable time
+ * (`nextActionAt`, or `startsAt` before the first run) has passed, in pages
+ * of SCHEDULER_BATCH_SIZE ordered by (that time, id), at most
+ * SCHEDULER_MAX_PAGES pages per tick. Each processed tournament moves its
+ * time forward, and a failing one is pushed back by SCHEDULER_FAILURE_BACKOFF,
+ * so a backlog drains in order without starving later ids.
+ */
+export const SCHEDULER_BATCH_SIZE = 50;
+export const SCHEDULER_MAX_PAGES = 4;
+export const SCHEDULER_FAILURE_BACKOFF_SECONDS = 60;
+/** How often a match waiting for content is rechecked (R4-069 / R4-071). */
+export const CONTENT_RECHECK_SECONDS = 30;
+
+/**
  * R4-075: why a match finished. Null players alone can't tell a bye from a
  * void match, so the reason is stored and shown in the bracket.
  */
@@ -170,6 +184,7 @@ export interface Tournament {
   winnerId: string | null;
   bracketRevision?: number;
   notifiedRevision?: number;
+  nextActionAt?: Date | null;
 }
 
 interface Match {
@@ -334,6 +349,7 @@ export class TournamentsService {
       }
       await this.advance(manager, tournament);
       await this.bumpRevision(manager, id);
+      await this.scheduleNext(manager, id);
     });
     await this.notifySafely(id);
   }
@@ -352,24 +368,74 @@ export class TournamentsService {
       await this.notifySafely(id);
     }
 
-    const due = await this.db.query<Array<{ id: string }>>(
-      `SELECT id FROM tournaments WHERE (status = 'registration' AND "startsAt" <= now())
-       OR status = 'running' ORDER BY "startsAt", id`,
-    );
-    for (const { id } of due) {
-      // R4-070: one bracket's failure must not stop the others advancing.
-      let changed = false;
-      try {
-        changed = await this.processOne(id);
-      } catch (err) {
-        this.logger.error(
-          `Tournament ${id}: scheduler step failed, continuing with the next one: ${(err as Error).message}`,
-          (err as Error).stack,
-        );
-        continue;
+    // R4-071: page through due ids only, via the indexed due time.
+    let after: { at: string; id: string } | null = null;
+    for (let page = 0; page < SCHEDULER_MAX_PAGES; page++) {
+      const due: Array<{ id: string; at: string }> = await this.db.query(
+        `SELECT id, COALESCE("nextActionAt", "startsAt")::text AS at
+         FROM tournaments
+         WHERE status IN ('registration', 'running')
+           AND COALESCE("nextActionAt", "startsAt") <= now()
+           AND ($1::timestamptz IS NULL
+                OR (COALESCE("nextActionAt", "startsAt"), id) > ($1::timestamptz, $2::uuid))
+         ORDER BY COALESCE("nextActionAt", "startsAt"), id
+         LIMIT $3`,
+        [after?.at ?? null, after?.id ?? null, SCHEDULER_BATCH_SIZE],
+      );
+      for (const { id } of due) {
+        // R4-070: one bracket's failure must not stop the others advancing.
+        let changed = false;
+        try {
+          changed = await this.processOne(id);
+        } catch (err) {
+          this.logger.error(
+            `Tournament ${id}: scheduler step failed, continuing with the next one: ${(err as Error).message}`,
+            (err as Error).stack,
+          );
+          await this.backOff(id);
+          continue;
+        }
+        if (changed) await this.notifySafely(id);
       }
-      if (changed) await this.notifySafely(id);
+      if (due.length < SCHEDULER_BATCH_SIZE) break;
+      const last = due[due.length - 1];
+      after = { at: last.at, id: last.id };
     }
+  }
+
+  /** R4-071: push a failing tournament back so it can't hog every batch. */
+  private async backOff(id: string): Promise<void> {
+    try {
+      await this.db.query(
+        `UPDATE tournaments SET "nextActionAt" = now() + make_interval(secs => $2)
+         WHERE id = $1`,
+        [id, SCHEDULER_FAILURE_BACKOFF_SECONDS],
+      );
+    } catch (err) {
+      this.logger.warn(`Tournament ${id}: could not back off: ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * R4-071: derive the next time this tournament needs the scheduler: the
+   * earliest open-match deadline, or a short recheck while a match waits for
+   * content. Future matches are skipped until then. Finished tournaments
+   * get NULL and drop out of the due index.
+   */
+  private async scheduleNext(manager: EntityManager, id: string): Promise<void> {
+    await manager.query(
+      `UPDATE tournaments t SET "nextActionAt" = CASE
+         WHEN t.status IN ('registration', 'running') THEN COALESCE(
+           (SELECT LEAST(
+              MIN(m.deadline) FILTER (WHERE m."finishedAt" IS NULL AND m.deadline IS NOT NULL),
+              MIN(now() + make_interval(secs => $2))
+                FILTER (WHERE m."finishedAt" IS NULL AND m."waitingForContentSince" IS NOT NULL))
+            FROM tournament_matches m WHERE m."tournamentId" = t.id),
+           now() + make_interval(secs => $3))
+         ELSE NULL END
+       WHERE t.id = $1`,
+      [id, CONTENT_RECHECK_SECONDS, SCHEDULER_FAILURE_BACKOFF_SECONDS],
+    );
   }
 
   /** Seed or advance one tournament in its own transaction. */
@@ -386,6 +452,7 @@ export class TournamentsService {
         changed = await this.advance(manager, tournament);
       }
       if (changed) await this.bumpRevision(manager, id);
+      await this.scheduleNext(manager, id);
       return changed;
     });
   }
