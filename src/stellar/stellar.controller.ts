@@ -1,8 +1,9 @@
 import { Controller, Get, Inject, VERSION_NEUTRAL } from '@nestjs/common';
 import { ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Public } from '../auth/decorators/public.decorator';
-import { STELLAR_CONFIG, TOKEN_DECIMALS } from './stellar.constants';
+import { STELLAR_CONFIG } from './stellar.constants';
 import type { StellarConfig } from './stellar.config';
+import { getTokenDecimals } from './stellar.config';
 import { StellarRpcService } from './services/stellar-rpc.service';
 
 /**
@@ -37,7 +38,7 @@ export class StellarController {
       // The resolver address is public by design: players can verify that the
       // account authorised to release their pot is the one they expect.
       resolverPublicKey: this.config.resolverPublicKey || null,
-      tokenDecimals: TOKEN_DECIMALS,
+      tokenDecimals: getTokenDecimals(),
     };
   }
 

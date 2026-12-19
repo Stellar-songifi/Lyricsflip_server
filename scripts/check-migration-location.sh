@@ -23,16 +23,28 @@ fi
 # filename prefix must be unique too, and must match the class name.
 migration_files=$(git ls-files --cached --others --exclude-standard -- 'src/migrations/*.ts' 'src/migrations/*.js')
 
-dup_prefixes=$(
-  printf '%s\n' "$migration_files" | sed -nE 's#^src/migrations/([0-9]{13})-.*#\1#p' | sort | uniq -d
+# Collect every 13-digit timestamp used by a migration, either as the filename
+# prefix or as the class-name suffix, together with the file that uses it.
+timestamp_owners=$(
+  for file in $migration_files; do
+    prefix=$(basename "$file" | grep -oE '^[0-9]{13}' || true)
+    class_ts=$(grep -hoE 'class [A-Za-z_]+[0-9]{13}' "$file" 2>/dev/null |
+      grep -oE '[0-9]{13}$' | head -n 1 || true)
+    [ -n "$prefix" ] && printf '%s\t%s\n' "$prefix" "$file"
+    [ -n "$class_ts" ] && printf '%s\t%s\n' "$class_ts" "$file"
+  done | sort -u
 )
-dup_classes=$(
-  printf '%s\n' "$migration_files" | xargs grep -hoE 'class [A-Za-z_]+[0-9]{13}' 2>/dev/null |
-    grep -oE '[0-9]{13}$' | sort | uniq -d || true
+
+dup_timestamps=$(
+  printf '%s\n' "$timestamp_owners" | cut -f1 | sort | uniq -d
 )
-if [ -n "$dup_prefixes$dup_classes" ]; then
+if [ -n "$dup_timestamps" ]; then
   echo "Migration timestamps must be unique. Shared by more than one migration:" >&2
-  printf '%s\n' $dup_prefixes $dup_classes | sort -u >&2
+  while IFS= read -r ts; do
+    [ -z "$ts" ] && continue
+    echo "  $ts:" >&2
+    printf '%s\n' "$timestamp_owners" | awk -F'\t' -v t="$ts" '$1 == t { print "    " $2 }' >&2
+  done <<< "$dup_timestamps"
   exit 1
 fi
 
