@@ -37,6 +37,12 @@ export enum GameMode {
   ['previousMatchId'],
   { unique: true, where: "\"status\" = 'waiting_for_player'" },
 )
+// R4-063: invitation inbox lookup (recipient, newest first, waiting only).
+@Index(
+  'IDX_game_sessions_invitation_inbox',
+  ['playerTwoId', 'createdAt', 'id'],
+  { where: "\"status\" = 'waiting_for_player'" },
+)
 export class GameSession {
   @PrimaryGeneratedColumn('uuid')
   id: string;

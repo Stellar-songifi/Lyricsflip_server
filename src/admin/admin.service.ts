@@ -11,6 +11,8 @@ import { MockTokenService } from '../tokens/services/mock-token.service';
 import { UsersService } from '../users/users.service';
 import { LyricsService } from '../lyrics/lyrics.service';
 import { CreateLyricDto } from '../lyrics/dto/create-lyric.dto';
+import { CreateLyricsDto } from '../lyrics/dto/create-lyrics.dto';
+import { catalogKey } from '../lyrics/catalog-key';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
 import {
@@ -317,12 +319,12 @@ export class AdminService {
     return this.lyricsService.remove(id);
   }
 
-  async restoreLyric(id: number) {
+  async restoreLyric(id: number, confirmSourceWithdrawal = false) {
     const lyric = await this.lyricsService.findOneIncludingInactive(id);
     if (lyric.isActive) {
       throw new ConflictException(`Lyric with id ${id} is already active`);
     }
-    return this.lyricsService.restore(id);
+    return this.lyricsService.restore(id, { confirmSourceWithdrawal });
   }
 
   async importLyrics(
@@ -362,14 +364,16 @@ export class AdminService {
         report.rows.push({
           row: line,
           status: 'error',
+          // Field-specific diagnostics (R4-080).
           errors: validationErrors.flatMap((e) =>
-            Object.values(e.constraints ?? {}),
+            Object.values(e.constraints ?? {}).map((m) => `${e.property}: ${m}`),
           ),
         });
         continue;
       }
 
-      const key = `${dto.artist}\u0000${dto.songTitle}`;
+      // Same normalised identity bulkUpsert matches on (R4-079).
+      const key = catalogKey(dto.artist, dto.songTitle);
       const firstLine = seen.get(key);
       if (firstLine !== undefined) {
         report.errors++;
@@ -383,6 +387,23 @@ export class AdminService {
         continue;
       }
       seen.set(key, line);
+
+      // R4-080: run the same normalizers bulkUpsert uses, so a row it would
+      // reject is reported here with its line number instead of aborting
+      // the whole catalogue's transaction.
+      const normalizerErrors = this.lyricsService.previewImportRow(
+        dto as unknown as CreateLyricsDto,
+      );
+      if (normalizerErrors.length > 0) {
+        report.errors++;
+        report.rows.push({
+          row: line,
+          status: 'error',
+          errors: normalizerErrors.map((e) => `${e.field}: ${e.message}`),
+        });
+        continue;
+      }
+
       valid.push({ line, dto });
     }
 
@@ -398,7 +419,7 @@ export class AdminService {
     const toUpdate: Array<{ line: number; dto: CreateLyricDto }> = [];
 
     for (const entry of valid) {
-      const key = `${entry.dto.artist}\u0000${entry.dto.songTitle}`;
+      const key = catalogKey(entry.dto.artist, entry.dto.songTitle);
       const exists = existingKeys.has(key);
       if (exists && mode === 'create-only') {
         report.skipped++;
@@ -423,20 +444,29 @@ export class AdminService {
       return report;
     }
 
-    if (toCreate.length > 0 || toUpdate.length > 0) {
-      await this.lyricsService.bulkUpsert(
-        [...toCreate, ...toUpdate].map(({ dto }) => dto),
-        user,
+    // R4-079: the counts come from what bulkUpsert actually did inside its
+    // transaction, so an unchanged row is "skipped", not "updated", and a
+    // key another import added meanwhile is updated rather than duplicated.
+    const entries = [...toCreate, ...toUpdate];
+    if (entries.length > 0) {
+      const outcome = await this.lyricsService.bulkUpsert(
+        entries.map(({ dto }) => dto) as unknown as CreateLyricsDto[],
+        user as never,
+        mode,
       );
-    }
-
-    for (const entry of toCreate) {
-      report.created++;
-      report.rows.push({ row: entry.line, status: 'created' });
-    }
-    for (const entry of toUpdate) {
-      report.updated++;
-      report.rows.push({ row: entry.line, status: 'updated' });
+      for (const row of outcome.rows) {
+        const line = entries[row.index].line;
+        if (row.status === 'inserted') {
+          report.created++;
+          report.rows.push({ row: line, status: 'created' });
+        } else if (row.status === 'updated') {
+          report.updated++;
+          report.rows.push({ row: line, status: 'updated' });
+        } else {
+          report.skipped++;
+          report.rows.push({ row: line, status: 'skipped' });
+        }
+      }
     }
     report.rows.sort((a, b) => a.row - b.row);
 
