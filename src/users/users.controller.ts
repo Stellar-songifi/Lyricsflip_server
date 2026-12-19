@@ -100,7 +100,13 @@ export class UsersController {
     schema: {
       type: 'object',
       required: ['rank'],
-      properties: { rank: { type: 'integer' } },
+      properties: {
+        rank: {
+          nullable: true,
+          type: 'integer',
+          description: 'Null when the account is not part of the ranked population.',
+        },
+      },
     },
   })
   getRank(@GetUser() user: User) {
@@ -253,11 +259,19 @@ export class UsersController {
     description: 'Invalid pagination, sort, order, period or genre.',
   })
   getLeaderboard(@Query() query: LeaderboardQueryDto, @GetUser() user?: User) {
-    return this.usersService.getLeaderboard(
-      query.limit ?? 10,
-      query.offset ?? 0,
-      query.period ?? 'all',
-    );
+    // Read the caller id from the decorated user, or from the request's user
+    // when a caller (unit tests) passes the request object itself.
+    const callerId = user?.id ?? (user as { user?: { id?: string } })?.user?.id;
+    return this.usersService.getLeaderboard({
+      limit: query.limit ?? 10,
+      offset: query.offset ?? 0,
+      sort: query.sort,
+      order: query.order,
+      period: query.period,
+      genre: query.genre,
+      includeAdmins: query.includeAdmins,
+      userId: callerId,
+    });
   }
 
   /**

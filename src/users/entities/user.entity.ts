@@ -163,18 +163,6 @@ export class User {
   @Column({ type: 'timestamptz', nullable: true })
   lastPlayedAt?: Date | null;
 
-  /**
-   * Consecutive days the user has completed the daily challenge. Incremented
-   * when the daily challenge is played on a new calendar day and reset when a
-   * day is skipped.
-   */
-  @Column({ type: 'int', default: 0 })
-  dailyStreak: number;
-
-  /** The last calendar day (UTC) the daily challenge was completed. */
-  @Column({ type: 'date', nullable: true })
-  lastDailyPlayedAt?: string | null;
-
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 
