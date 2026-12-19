@@ -19,6 +19,12 @@ import {
   SubmitResult,
   UnsignedTransaction,
 } from './stellar-rpc.service';
+
+/** Result of opening a pot, including the on-chain terms when readable. */
+export interface OpenPotResult extends SubmitResult {
+  /** Snapshot of the pot as stored on-chain, when it could be read back. */
+  pot?: OnChainPot;
+}
 import type { TransactionSigner } from './transaction-signer';
 import { Stroops, toBigInt } from '../amount.util';
 
@@ -40,6 +46,12 @@ export interface OnChainPot {
   status: PotStatus;
   /** Ledger after which a player may reclaim their own stake via `claim_refund`. */
   deadlineLedger: number;
+  /**
+   * Fee (in basis points) snapshotted when the pot was opened. Resolution
+   * charges this snapshot rather than the contract's current config, so
+   * changing `set_fee` never alters the terms of an already-open pot.
+   */
+  feeBps: number;
 }
 
 /**
@@ -68,7 +80,7 @@ export class EscrowContractService {
     playerAAddress: string,
     playerBAddress: string,
     stake: Stroops,
-  ): Promise<SubmitResult> {
+  ): Promise<OpenPotResult> {
     const transaction = await this.rpc.buildInvocation(
       resolver.publicKey(),
       this.config.escrowContractId,
@@ -85,7 +97,20 @@ export class EscrowContractService {
       `Opening pot for session ${sessionId} with stake ${stake}`,
     );
 
-    return this.rpc.signAndSubmit(transaction, resolver);
+    const result = await this.rpc.signAndSubmit(transaction, resolver);
+
+    // Surface the pot's immutable terms (deadline ledger and fee snapshot) so
+    // the caller can persist them and avoid later `get_pot` lookups. This is
+    // best-effort: the pot is already open on-chain, so a failed read must not
+    // fail the open itself.
+    if (result.success) {
+      const pot = await this.getPot(sessionId);
+      if (pot) {
+        return { ...result, pot };
+      }
+    }
+
+    return result;
   }
 
   /**
@@ -243,6 +268,10 @@ export class EscrowContractService {
    *
    * This is the source of truth for reconciliation: when a submission's outcome
    * is ambiguous, the pot's status says whether the funds actually moved.
+   *
+   * It is deliberately *not* used when listing historical wagers: the pot's
+   * immutable details (deadline ledger, fee snapshot) are persisted locally
+   * when the pot opens, so history pages perform zero pot lookups.
    */
   async getPot(sessionId: string): Promise<OnChainPot | null> {
     try {
@@ -265,6 +294,9 @@ export class EscrowContractService {
         fundedB: Boolean(raw.funded_b),
         status: String(raw.status) as PotStatus,
         deadlineLedger: Number(raw.deadline_ledger ?? 0),
+        // Legacy pots opened before the fee snapshot existed fall back to 0,
+        // matching the contract's migration default.
+        feeBps: Number(raw.fee_bps ?? 0),
       };
     } catch (error) {
       this.logger.warn(

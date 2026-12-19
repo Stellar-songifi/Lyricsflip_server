@@ -16,7 +16,7 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { IsNull, Not, Repository } from 'typeorm';
+import { DataSource, IsNull, Not, Repository } from 'typeorm';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { Wager, WagerStatus } from '../entities/wager.entity';
 import { User } from '../../users/entities/user.entity';
@@ -62,6 +62,71 @@ export interface WagerResult {
     userId: string;
     transaction: UnsignedTransaction;
   }>;
+}
+
+/**
+ * Confirmed transfer amounts recorded alongside a settlement receipt.
+ * `gross = fee + net` always holds for fee-bearing wins; refunds carry a zero
+ * fee and `net` equal to the returned amount.
+ */
+export interface SettlementReceiptAmounts {
+  grossStroops: Stroops;
+  feeStroops: Stroops;
+  netStroops: Stroops;
+}
+
+/**
+ * Resolves the token decimals in effect for the active configuration. Used
+ * only when snapshotting a new wager; historical rows keep their own snapshot.
+ */
+function resolveConfiguredDecimals(configService: ConfigService): number {
+  const raw = configService.get<number | string>('TOKEN_DECIMALS');
+  const parsed = typeof raw === 'string' ? Number(raw) : raw;
+  return typeof parsed === 'number' && Number.isFinite(parsed) && parsed >= 0
+    ? parsed
+    : 7;
+}
+
+/**
+ * Renders base units using a snapshot of the decimals that were in effect when
+ * the wager was recorded. Rows of unknown origin fall back to the current
+ * configuration so legacy activity is not reinterpreted silently.
+ */
+function displayFromStroops(
+  stroops: Stroops,
+  snapshotDecimals: number | null | undefined,
+  fallbackDecimals: number,
+): string {
+  const decimals =
+    typeof snapshotDecimals === 'number' && snapshotDecimals >= 0
+      ? snapshotDecimals
+      : fallbackDecimals;
+  if (decimals === 7) {
+    return fromStroops(stroops);
+  }
+  const divisor = 10 ** decimals;
+  return (stroops / divisor).toFixed(decimals).replace(/\.?0+$/, '');
+}
+
+/**
+ * Runs `worker` over `items` with at most `concurrency` in flight at once.
+ */
+async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  const limit = Math.max(1, Math.floor(concurrency));
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, () =>
+    (async () => {
+      while (cursor < items.length) {
+        const index = cursor++;
+        await worker(items[index]);
+      }
+    })(),
+  );
+  await Promise.all(runners);
 }
 /**
  * Persists a wager row. Kept as a module-level helper so persistence logic is
@@ -127,6 +192,30 @@ export class WagerService {
     const minutes =
       this.configService.get<number>('WAGER_STAKE_DEADLINE_MINUTES') ?? 15;
     return minutes * 60_000;
+  }
+
+  /**
+   * Maximum number of concurrent on-chain pot lookups allowed while
+   * backfilling legacy rows. Configurable via
+   * `WAGER_LEGACY_LOOKUP_CONCURRENCY`, default 4.
+   */
+  private get legacyLookupConcurrency(): number {
+    const configured = this.configService.get<number>(
+      'WAGER_LEGACY_LOOKUP_CONCURRENCY',
+    );
+    return typeof configured === 'number' && configured > 0
+      ? Math.floor(configured)
+      : 4;
+  }
+
+  /** Active Stellar network, snapshotted onto new wager rows. */
+  private get activeNetwork(): string {
+    return this.configService.get<string>('STELLAR_NETWORK', 'testnet');
+  }
+
+  /** Active token decimals, snapshotted onto new wager rows. */
+  private get activeDecimals(): number {
+    return resolveConfiguredDecimals(this.configService);
   }
 
   /**
@@ -210,6 +299,8 @@ export class WagerService {
         totalPotStroops: multiplyStroops(stake, 2),
         status: WagerStatus.PENDING,
         settlementMode: this.tokenService.settlementMode,
+        network: this.activeNetwork,
+        tokenDecimals: this.activeDecimals,
       });
       wager = await this.wagerRepository.save(wager);
 
@@ -226,6 +317,12 @@ export class WagerService {
 
       wager.escrowTxHash = escrowResult.txHash ?? null;
       wager.status = WagerStatus.AWAITING_STAKES;
+      // Persist the claim deadline ledger reported by the pot open so listing
+      // never has to call getPot for immutable historical details.
+      const openedDeadlineLedger = this.extractDeadlineLedger(escrowResult);
+      if (openedDeadlineLedger !== null) {
+        wager.claimDeadlineLedger = openedDeadlineLedger;
+      }
       wager = await this.wagerRepository.save(wager);
 
       // Step 3 — stake player one only. Player two has not agreed to anything
@@ -477,7 +574,13 @@ export class WagerService {
 
       // Step 3 — commit the observed outcome.
       wager.status = WagerStatus.WON;
-      wager.resultMessage = `Winner paid ${fromStroops(wager.totalPotStroops)} LYRIC`;
+      const winAmounts = this.buildWinReceiptAmounts(wager, payout);
+      this.applySettlementReceipt(wager, winAmounts);
+      wager.resultMessage = `Winner paid ${displayFromStroops(
+        winAmounts.netStroops,
+        wager.tokenDecimals,
+        this.activeDecimals,
+      )} LYRIC`;
       wager = await this.wagerRepository.save(wager);
 
       return { success: true, wager, message: wager.resultMessage };
@@ -563,6 +666,8 @@ export class WagerService {
 
       // Step 3 — commit the observed outcome.
       wager.status = WagerStatus.REFUNDED;
+      const refundAmounts = this.buildRefundReceiptAmounts(wager, refund);
+      this.applySettlementReceipt(wager, refundAmounts);
       wager.resultMessage = 'Draw — both stakes refunded';
       wager = await saveWager(this.wagerRepository, wager);
 
@@ -616,8 +721,18 @@ export class WagerService {
     }
 
     wager.status = wager.winnerId ? WagerStatus.WON : WagerStatus.REFUNDED;
+    if (!wager.settlementGrossStroops) {
+      const amounts = wager.winnerId
+        ? this.buildWinReceiptAmounts(wager, null)
+        : this.buildRefundReceiptAmounts(wager, null);
+      this.applySettlementReceipt(wager, amounts);
+    }
     wager.resultMessage = wager.winnerId
-      ? `Winner paid ${fromStroops(wager.totalPotStroops)} LYRIC`
+      ? `Winner paid ${displayFromStroops(
+          wager.settlementNetStroops ?? wager.totalPotStroops,
+          wager.tokenDecimals,
+          this.activeDecimals,
+        )} LYRIC`
       : 'Draw — both stakes refunded';
     const saved = await this.wagerRepository.save(wager);
 
@@ -679,12 +794,64 @@ export class WagerService {
     };
   }
 
+  /**
+   * Backfills `claimDeadlineLedger` for legacy Stellar rows that were recorded
+   * before the deadline was persisted at pot-open time. Lookups are bounded by
+   * {@link legacyLookupConcurrency} so a large legacy page cannot fan out into
+   * unbounded RPC traffic.
+   */
+  async backfillClaimDeadlines(
+    limit = 100,
+  ): Promise<{ scanned: number; updated: number }> {
+    if (!this.escrow) {
+      return { scanned: 0, updated: 0 };
+    }
+
+    const legacyRows = await this.wagerRepository.find({
+      where: {
+        settlementMode: 'stellar',
+        escrowTxHash: Not(IsNull()),
+        claimDeadlineLedger: IsNull(),
+      },
+      order: { createdAt: 'ASC', id: 'ASC' } as const,
+      take: limit,
+    });
+
+    let updated = 0;
+    await runWithConcurrency(
+      legacyRows,
+      this.legacyLookupConcurrency,
+      async (wager) => {
+        try {
+          const pot = await this.escrow?.getPot(wager.sessionId);
+          const deadlineLedger = pot?.deadlineLedger ?? null;
+          if (deadlineLedger === null) {
+            return;
+          }
+          await this.wagerRepository.update(
+            { id: wager.id, claimDeadlineLedger: IsNull() },
+            { claimDeadlineLedger: deadlineLedger },
+          );
+          updated += 1;
+        } catch (error) {
+          this.logger.warn(
+            `Failed to backfill claim deadline for wager ${wager.id}: ${(error as Error).message}`,
+          );
+        }
+      },
+    );
+
+    return { scanned: legacyRows.length, updated };
+  }
+
   async toView(wager: Wager, userId: string): Promise<WagerViewDto> {
     const isStellar = wager.settlementMode === 'stellar';
-    const network = this.configService.get<string>(
-      'STELLAR_NETWORK',
-      'testnet',
-    );
+    // Prefer the network snapshotted when the wager was recorded so a later
+    // configuration change cannot rewrite historical explorer links.
+    const network =
+      wager.network ??
+      this.configService.get<string>('STELLAR_NETWORK', 'testnet');
+    const fallbackDecimals = this.activeDecimals;
     const transaction = (hash: string | null | undefined) =>
       hash
         ? {
@@ -696,10 +863,6 @@ export class WagerService {
           }
         : null;
 
-    const pot =
-      isStellar && wager.escrowTxHash
-        ? await this.escrow?.getPot(wager.sessionId)
-        : null;
     const opponent =
       wager.playerAId === userId
         ? wager.playerB
@@ -707,16 +870,54 @@ export class WagerService {
           ? wager.playerA
           : null;
 
+    const grossStroops =
+      wager.settlementGrossStroops ?? wager.totalPotStroops;
+    const feeStroops = wager.settlementFeeStroops ?? 0;
+    const netStroops =
+      wager.settlementNetStroops ?? Math.max(0, grossStroops - feeStroops);
+
     return {
       id: wager.id,
       sessionId: wager.sessionId,
       stake: {
         stroops: wager.stakeStroops,
-        display: fromStroops(wager.stakeStroops),
+        display: displayFromStroops(
+          wager.stakeStroops,
+          wager.tokenDecimals,
+          fallbackDecimals,
+        ),
       },
       totalPot: {
         stroops: wager.totalPotStroops,
-        display: fromStroops(wager.totalPotStroops),
+        display: displayFromStroops(
+          wager.totalPotStroops,
+          wager.tokenDecimals,
+          fallbackDecimals,
+        ),
+      },
+      grossPot: {
+        stroops: grossStroops,
+        display: displayFromStroops(
+          grossStroops,
+          wager.tokenDecimals,
+          fallbackDecimals,
+        ),
+      },
+      platformFee: {
+        stroops: feeStroops,
+        display: displayFromStroops(
+          feeStroops,
+          wager.tokenDecimals,
+          fallbackDecimals,
+        ),
+      },
+      netPayout: {
+        stroops: netStroops,
+        display: displayFromStroops(
+          netStroops,
+          wager.tokenDecimals,
+          fallbackDecimals,
+        ),
       },
       opponentUsername: opponent?.username ?? null,
       status: wager.status,
@@ -724,9 +925,83 @@ export class WagerService {
       playerAStake: transaction(wager.playerAStakeTxHash),
       playerBStake: transaction(wager.playerBStakeTxHash),
       settlement: transaction(wager.settlementTxHash),
-      claimDeadlineLedger: pot?.deadlineLedger || null,
+      claimDeadlineLedger: wager.claimDeadlineLedger ?? null,
       stakeDeadline: wager.stakeDeadline ?? null,
     };
+  }
+
+  /**
+   * Extracts the claim deadline ledger from an escrow open result, tolerating
+   * the different shapes the token/escrow services may return.
+   */
+  private extractDeadlineLedger(result: unknown): number | null {
+    if (!result || typeof result !== 'object') {
+      return null;
+    }
+    const candidate = result as Record<string, unknown>;
+    const direct =
+      candidate.deadlineLedger ??
+      candidate.claimDeadlineLedger ??
+      (candidate.pot as Record<string, unknown> | undefined)?.deadlineLedger;
+    return typeof direct === 'number' && Number.isFinite(direct)
+      ? direct
+      : null;
+  }
+
+  /**
+   * Builds the settlement receipt amounts for a win. Uses the confirmed
+   * transfer amounts when the token service reports them, otherwise derives
+   * the fee from the gross pot so `gross = fee + net` always holds.
+   */
+  private buildWinReceiptAmounts(
+    wager: Wager,
+    payout: TokenTransactionResult | null,
+  ): SettlementReceiptAmounts {
+    const grossStroops = wager.totalPotStroops;
+    const reported = payout as unknown as Record<string, unknown> | null;
+    const reportedFee = reported?.feeStroops;
+    const reportedNet = reported?.netStroops ?? reported?.amountStroops;
+
+    let feeStroops: Stroops;
+    if (typeof reportedFee === 'number' && Number.isFinite(reportedFee)) {
+      feeStroops = Math.max(0, reportedFee);
+    } else if (
+      typeof reportedNet === 'number' &&
+      Number.isFinite(reportedNet)
+    ) {
+      feeStroops = Math.max(0, grossStroops - reportedNet);
+    } else {
+      feeStroops = 0;
+    }
+
+    const netStroops = Math.max(0, grossStroops - feeStroops);
+    return { grossStroops, feeStroops, netStroops };
+  }
+
+  /**
+   * Builds the settlement receipt amounts for a refund: zero fee and the
+   * returned amount as net.
+   */
+  private buildRefundReceiptAmounts(
+    wager: Wager,
+    refund: TokenTransactionResult | null,
+  ): SettlementReceiptAmounts {
+    const reported = refund as unknown as Record<string, unknown> | null;
+    const reportedNet = reported?.netStroops ?? reported?.amountStroops;
+    const returned =
+      typeof reportedNet === 'number' && Number.isFinite(reportedNet)
+        ? Math.max(0, reportedNet)
+        : wager.totalPotStroops;
+    return { grossStroops: returned, feeStroops: 0, netStroops: returned };
+  }
+
+  private applySettlementReceipt(
+    wager: Wager,
+    amounts: SettlementReceiptAmounts,
+  ): void {
+    wager.settlementGrossStroops = amounts.grossStroops;
+    wager.settlementFeeStroops = amounts.feeStroops;
+    wager.settlementNetStroops = amounts.netStroops;
   }
 
   /**

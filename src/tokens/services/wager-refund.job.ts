@@ -105,6 +105,17 @@ export class WagerRefundJob {
         return;
       }
 
+      // A refund returns the staked amount in full: the contract deducts no
+      // fee, so the settlement receipt records a zero fee and the returned
+      // amount as the net payout (gross === fee + net).
+      if (settled) {
+        await this.wagerService.recordSettlementReceipt(settled, {
+          grossAmount: settled.totalPot,
+          feeAmount: 0,
+          netAmount: settled.totalPot,
+        });
+      }
+
       await this.gameSessionRepository.update(
         { id: wager.sessionId },
         { status: GameSessionStatus.ABANDONED },

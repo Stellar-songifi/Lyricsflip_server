@@ -125,6 +125,7 @@ export class WagerReconcileJob {
           try {
             const result = await this.wagerService.reconcileWager(wager.sessionId);
             if (result?.success) {
+              await this.persistSettlementBreakdown(wager, result);
               this.attempts.delete(wager.id);
               this.logger.log(`Wager ${wager.id} reconciled: ${result.message}`);
               return;
@@ -165,6 +166,67 @@ export class WagerReconcileJob {
         },
       );
     }
+  }
+
+  /**
+   * Persists the confirmed gross pot, platform fee and net payout (in base units
+   * and display values) onto the wager receipt so historical rows can reconcile
+   * what actually arrived on-chain.
+   */
+  private async persistSettlementBreakdown(
+    wager: Wager,
+    result: any,
+  ): Promise<void> {
+    const breakdown = result?.settlement ?? result?.receipt ?? result;
+    if (!breakdown) return;
+
+    const grossAmount = this.toAmount(breakdown.grossAmount ?? breakdown.grossPot ?? breakdown.totalPot);
+    const feeAmount = this.toAmount(breakdown.feeAmount ?? breakdown.platformFee ?? breakdown.fee ?? 0);
+    const netAmount = this.toAmount(
+      breakdown.netAmount ?? breakdown.netPayout ?? breakdown.payoutAmount ?? breakdown.amount,
+    );
+
+    if (grossAmount === undefined && feeAmount === undefined && netAmount === undefined) {
+      return;
+    }
+
+    const resolvedGross =
+      grossAmount ?? (netAmount !== undefined ? netAmount + (feeAmount ?? 0) : undefined);
+    const resolvedNet =
+      netAmount ?? (grossAmount !== undefined ? grossAmount - (feeAmount ?? 0) : undefined);
+
+    const patch: Partial<Wager> = {};
+    const assign = (key: string, value: any) => {
+      if (value !== undefined && key in (wager as any)) {
+        (patch as any)[key] = value;
+      }
+    };
+
+    assign('grossAmount', resolvedGross);
+    assign('feeAmount', feeAmount ?? 0);
+    assign('netAmount', resolvedNet);
+    assign('grossAmountBaseUnits', breakdown.grossAmountBaseUnits ?? breakdown.grossBaseUnits);
+    assign('feeAmountBaseUnits', breakdown.feeAmountBaseUnits ?? breakdown.feeBaseUnits);
+    assign('netAmountBaseUnits', breakdown.netAmountBaseUnits ?? breakdown.netBaseUnits);
+    assign('grossAmountDisplay', breakdown.grossAmountDisplay ?? breakdown.grossDisplay);
+    assign('feeAmountDisplay', breakdown.feeAmountDisplay ?? breakdown.feeDisplay);
+    assign('netAmountDisplay', breakdown.netAmountDisplay ?? breakdown.netDisplay);
+
+    if (Object.keys(patch).length === 0) return;
+
+    try {
+      await this.wagerRepository.update({ id: wager.id }, patch);
+    } catch (error) {
+      this.logger.warn(
+        `Failed to persist settlement breakdown for wager ${wager.id}: ${(error as Error).message}`,
+      );
+    }
+  }
+
+  private toAmount(value: any): number | undefined {
+    if (value === undefined || value === null) return undefined;
+    const parsed = typeof value === 'number' ? value : Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
   }
 
   private computeOldestSettlingAgeSeconds(stuck: Wager[]): number {
