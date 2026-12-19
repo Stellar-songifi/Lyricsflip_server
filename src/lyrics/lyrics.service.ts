@@ -6,7 +6,7 @@ import {
   Inject,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, In, Repository } from 'typeorm';
+import { DataSource, In, Repository, SelectQueryBuilder } from 'typeorm';
 import { Cache } from 'cache-manager';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import { Lyrics } from './entities/lyrics.entity';
@@ -18,6 +18,36 @@ import { Genre } from './entities/genre.enum';
 import { MAX_PAGE_SIZE } from '../common/dto/pagination-query.dto';
 import { normalizeDecade } from '../game/progression.util';
 import { AdminLyricSortBy, SortOrder } from '../admin/dto/admin-query.dto';
+import { snippetLength, truncateSnippet } from './snippet.util';
+import { catalogKey } from './catalog-key';
+
+export type BulkUpsertMode = 'upsert' | 'create-only';
+
+export type BulkUpsertRowStatus = 'inserted' | 'updated' | 'skipped';
+
+/** Per-batch outcome of bulkUpsert (R4-079), in input order. */
+export interface BulkUpsertResult {
+  inserted: number;
+  updated: number;
+  skipped: number;
+  rows: Array<{ index: number; status: BulkUpsertRowStatus; id: number }>;
+}
+
+/** Fields the import compares to decide between "updated" and "skipped". */
+const IMPORT_COMPARED_FIELDS = [
+  'artist',
+  'artistAliases',
+  'songTitle',
+  'titleAliases',
+  'lyricSnippet',
+  'category',
+  'genre',
+  'decade',
+  'difficulty',
+  'source',
+  'sourceUrl',
+  'licence',
+] as const;
 
 /**
  * Maximum length of a lyric snippet served to players. Full lyric text is
@@ -65,6 +95,36 @@ export interface LyricsCacheStats {
   };
   ttlMs: number;
 }
+
+/**
+ * Filters shared by every lyric query (R4-077). Each public query method
+ * builds on {@link LyricsService.applyFilters}, so a filter can't be honoured
+ * by one method and silently dropped by another.
+ */
+export interface LyricsQueryFilter {
+  genre?: string;
+  decade?: number | string;
+  artist?: string;
+  /** Include inactive lyrics (admin tooling only). Defaults to false. */
+  includeInactive?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+/** Why a lyric is inactive (R4-081). */
+export enum DeactivationReason {
+  /** Withdrawn with every other lyric from the same source (takedown). */
+  SourceWithdrawal = 'source_withdrawal',
+  /** Removed individually by an editor. */
+  Removed = 'removed',
+}
+
+/** One field-level problem found while previewing an import row (R4-080). */
+export interface ImportFieldError {
+  field: string;
+  message: string;
+}
+
 
 @Injectable()
 export class LyricsService {
@@ -127,7 +187,7 @@ export class LyricsService {
    * must stay short.
    */
   private assertSnippetWithinLimit(snippet: string): void {
-    if (snippet.length > MAX_LYRIC_SNIPPET_LENGTH) {
+    if (snippetLength(snippet) > MAX_LYRIC_SNIPPET_LENGTH) {
       throw new BadRequestException(
         `lyricSnippet must be at most ${MAX_LYRIC_SNIPPET_LENGTH} characters`,
       );
@@ -349,34 +409,11 @@ export class LyricsService {
   }
 
   async create(createLyricsDto: CreateLyricsDto, user: User): Promise<Lyrics> {
-    // Derive lyricSnippet from content when the caller did not supply one.
-    // The entity column is non-nullable so we must guarantee a value here.
-    const lyricSnippet =
-      createLyricsDto.lyricSnippet?.trim() ||
-      (createLyricsDto.content ?? '').slice(0, MAX_LYRIC_SNIPPET_LENGTH).trim();
-
-    this.assertSnippetWithinLimit(lyricSnippet);
-    if (!lyricSnippet) {
-      throw new BadRequestException(
-        'Either lyricSnippet or content must be provided',
-      );
-    }
-
-    // Full lyric text is only used above to derive the snippet; it is never
-    // stored (R2-89, CONTENT_POLICY.md).
-    const fields = { ...createLyricsDto };
-    delete fields.content;
-
+    // Snippet derivation, decade/genre checks and the catalogue key all go
+    // through normalizeLyricFields, shared with update and bulkUpsert.
     const lyrics = this.lyricsRepository.create({
-      ...fields,
-      content: null as unknown as string,
-      lyricSnippet,
+      ...this.normalizeLyricFields(createLyricsDto),
       addedBy: user?.id ?? null,
-      // Store decades in the canonical "1990s" format used by the seed and
-      // the MusicDecade preference enum.
-      decade: createLyricsDto.decade
-        ? normalizeDecade(createLyricsDto.decade.toString()) ?? undefined
-        : undefined,
       createdBy: user,
     });
     const savedLyrics = (await this.lyricsRepository.save(lyrics)) as Lyrics;
@@ -386,51 +423,161 @@ export class LyricsService {
     return savedLyrics;
   }
 
+
   /**
-   * Paginated list of active lyrics, optionally filtered by genre and decade.
-   * `limit` is capped at MAX_PAGE_SIZE so no caller can dump the whole table.
+   * R4-078: the single place lyric fields are normalised, for create, update
+   * and import alike. Everything is validated before anything is returned,
+   * so a caller that throws here has touched neither storage nor cache.
+   *
+   * With `existing` (a patch), omitted fields keep their stored values: a
+   * decade-only edit leaves the snippet as it is. Without it (a create or an
+   * import row) a snippet or content is required.
    */
+  normalizeLyricFields(
+    input: Partial<CreateLyricsDto>,
+    existing?: Lyrics,
+  ): Partial<Lyrics> {
+    const { content, lyricSnippet, decade, ...rest } = (input ?? {}) as Partial<
+      CreateLyricsDto
+    > & { content?: string | null };
+    const fields: Partial<Lyrics> = {};
+    for (const [key, value] of Object.entries(rest)) {
+      if (value !== undefined) (fields as Record<string, unknown>)[key] = value;
+    }
+
+    const touchesSnippet =
+      LyricsService.hasValue(lyricSnippet) || LyricsService.hasValue(content);
+    if (touchesSnippet || !existing) {
+      const snippet = LyricsService.deriveSnippet({ lyricSnippet, content });
+      if (!snippet) {
+        throw new BadRequestException(
+          'Either lyricSnippet or content must be provided',
+        );
+      }
+      this.assertSnippetWithinLimit(snippet);
+      fields.lyricSnippet = snippet;
+    }
+
+    // Canonical "1990s" decade, as stored by the seed and MusicDecade.
+    if (LyricsService.hasValue(decade)) {
+      fields.decade = LyricsService.assertDecade(decade as string | number);
+    }
+    if (LyricsService.hasValue(fields.genre)) {
+      fields.genre = LyricsService.assertGenre(fields.genre as string);
+    }
+
+    const artist = fields.artist ?? existing?.artist;
+    const songTitle = fields.songTitle ?? existing?.songTitle;
+    if (artist !== undefined || songTitle !== undefined) {
+      fields.catalogKey = catalogKey(artist, songTitle);
+    }
+
+    // Full lyric text is only used to derive the snippet; it is never stored
+    // (R2-89, CONTENT_POLICY.md).
+    fields.content = null as unknown as string;
+    return fields;
+  }
+
+  /** True when applying `fields` to `current` would change a stored value. */
+  private static importChanges(current: Lyrics, fields: Partial<Lyrics>): boolean {
+    return IMPORT_COMPARED_FIELDS.some((key) => {
+      if (!(key in fields)) return false;
+      const next = (fields as Record<string, unknown>)[key];
+      const prev = (current as unknown as Record<string, unknown>)[key];
+      return JSON.stringify(next ?? null) !== JSON.stringify(prev ?? null);
+    });
+  }
+
+  /**
+   * The snippet a lyric is stored with: the caller's snippet, or the start of
+   * `content` cut on a complete character boundary (R4-082).
+   */
+  static deriveSnippet(item: { lyricSnippet?: string; content?: string | null }): string {
+    return (
+      item.lyricSnippet?.trim() ||
+      truncateSnippet(item.content ?? '', MAX_LYRIC_SNIPPET_LENGTH)
+    );
+  }
+
+  // ---------------------------------------------------------------------
+  // Queries (R4-077): one implementation per operation, all built on
+  // applyFilters so genre/decade/artist/active/pagination behave the same
+  // everywhere.
+  // ---------------------------------------------------------------------
+
+  /** Validate a genre filter, throwing a 400 listing the valid values. */
+  private static assertGenre(genre: string): Genre {
+    const validGenres = Object.values(Genre);
+    if (!validGenres.includes(genre as Genre)) {
+      throw new BadRequestException(`Invalid genre. Valid genres are: ${validGenres.join(', ')}`);
+    }
+    return genre as Genre;
+  }
+
+  /** Normalise a decade filter to "1990s", throwing a 400 when invalid. */
+  private static assertDecade(decade: number | string): string {
+    const decadeStr = normalizeDecade(decade.toString());
+    if (!decadeStr) {
+      throw new BadRequestException('Invalid decade. Please provide a decade such as 1990 or 1990s');
+    }
+    return decadeStr;
+  }
+
+  private static hasValue(value: unknown): boolean {
+    return value !== undefined && value !== null && value !== '';
+  }
+
+  /** Clamp pagination so no caller can pull the whole table. */
+  static page(limit?: number, offset?: number): { take: number; skip: number } {
+    return {
+      take: Math.min(Math.max(limit ?? MAX_PAGE_SIZE, 1), MAX_PAGE_SIZE),
+      skip: Math.max(offset ?? 0, 0),
+    };
+  }
+
+  /** Apply every supported filter to a `lyrics` query builder. */
+  private applyFilters(query: SelectQueryBuilder<Lyrics>, filter: LyricsQueryFilter): SelectQueryBuilder<Lyrics> {
+    if (!filter.includeInactive) {
+      query.andWhere('lyrics.isActive = :isActive', { isActive: true });
+    }
+    if (LyricsService.hasValue(filter.genre)) {
+      query.andWhere('lyrics.genre = :genre', { genre: LyricsService.assertGenre(filter.genre as string) });
+    }
+    if (LyricsService.hasValue(filter.decade)) {
+      query.andWhere('lyrics.decade = :decade', { decade: LyricsService.assertDecade(filter.decade as string) });
+    }
+    if (LyricsService.hasValue(filter.artist)) {
+      const artist = (filter.artist as string).trim();
+      if (!artist) throw new BadRequestException('artist is required');
+      query.andWhere('lyrics.artist = :artist', { artist });
+    }
+    return query;
+  }
+
+  /**
+   * The single filtered, paginated lyric listing. Every list-style method
+   * below delegates here.
+   */
+  async findLyrics(filter: LyricsQueryFilter = {}): Promise<Lyrics[]> {
+    const { take, skip } = LyricsService.page(filter.limit, filter.offset);
+    return this.applyFilters(
+      this.lyricsRepository.createQueryBuilder('lyrics').leftJoinAndSelect('lyrics.createdBy', 'user'),
+      filter,
+    )
+      .orderBy('lyrics.id', 'ASC')
+      .take(take)
+      .skip(skip)
+      .getMany();
+  }
+
+  /** Paginated list of active lyrics, optionally filtered by genre and decade. */
   async findAll(
     genre?: string,
     decade?: number | string,
     limit: number = MAX_PAGE_SIZE,
     offset: number = 0,
   ): Promise<Lyrics[]> {
-    const query = this.lyricsRepository
-      .createQueryBuilder('lyrics')
-      .leftJoinAndSelect('lyrics.createdBy', 'user');
-
-    if (genre) {
-      const validGenres = Object.values(Genre);
-      if (!validGenres.includes(genre as Genre)) {
-        throw new BadRequestException(
-          `Invalid genre. Valid genres are: ${validGenres.join(', ')}`,
-        );
-      }
-      query.andWhere('lyrics.genre = :genre', { genre });
-    }
-
-    if (decade !== undefined && decade !== null && decade !== '') {
-      const decadeStr = normalizeDecade(decade.toString());
-      if (!decadeStr) {
-        throw new BadRequestException(
-          'Invalid decade. Please provide a decade such as 1990 or 1990s',
-        );
-      }
-      query.andWhere('lyrics.decade = :decade', { decade: decadeStr });
-    }
-
-    query.andWhere('lyrics.isActive = :isActive', { isActive: true });
-
-    // Always capped: no caller can pull the whole table in one request.
-    const safeLimit = Math.min(Math.max(limit, 1), MAX_PAGE_SIZE);
-    const safeOffset = Math.max(offset, 0);
-
-    return query
-      .orderBy('lyrics.id', 'ASC')
-      .take(safeLimit)
-      .skip(safeOffset)
-      .getMany();
+    return this.findLyrics({ genre, decade, limit, offset });
   }
 
   /**
@@ -438,130 +585,89 @@ export class LyricsService {
    * decade. `count` is validated at the controller (1–20); the service also
    * clamps it as a defence-in-depth measure.
    */
-  async getRandomLyrics(
-    count: number = 1,
-    genre?: string,
-    decade?: number | string,
-  ): Promise<Lyrics[]> {
+  async getRandomLyrics(count: number = 1, genre?: string, decade?: number | string): Promise<Lyrics[]> {
     const safeCount = Math.min(Math.max(count, 1), MAX_RANDOM_COUNT);
-    const genreKey = genre ?? 'all';
-    const decadeKey = decade !== undefined && decade !== null && decade !== ''
-      ? decade.toString()
-      : 'all';
-    const cacheKey = `${cacheConfig.keys.randomLyrics}${safeCount}:${genreKey}:${decadeKey}`;
+    const genreKey = LyricsService.hasValue(genre) ? genre : 'all';
+    const decadeKey = LyricsService.hasValue(decade) ? String(decade) : 'all';
+    const cacheKey = this.namespacedKey(
+      await this.getNamespaceVersion(),
+      `${cacheConfig.keys.randomLyrics}${safeCount}:${genreKey}:${decadeKey}`,
+    );
 
-    return this.getOrLoad(cacheKey, cacheConfig.randomLyricsTtlMs, async () => {
-      const query = this.lyricsRepository.createQueryBuilder('lyrics');
-
-      if (genre) {
-        query.andWhere('lyrics.genre = :genre', { genre });
-      }
-      if (decade !== undefined && decade !== null && decade !== '') {
-        const decadeStr = normalizeDecade(decade.toString());
-        if (decadeStr) {
-          query.andWhere('lyrics.decade = :decade', { decade: decadeStr });
-        }
-      }
-
-      query
-        .andWhere('lyrics.isActive = :isActive', { isActive: true })
+    return this.getOrLoad(cacheKey, cacheConfig.randomLyricsTtlMs, () =>
+      this.applyFilters(this.lyricsRepository.createQueryBuilder('lyrics'), { genre, decade })
         .orderBy('RANDOM()')
-        .limit(safeCount);
-
-      return query.getMany();
-    });
+        .limit(safeCount)
+        .getMany(),
+    );
   }
 
   /**
-   * Active lyrics matching a category filter. `type` is either `'genre'` or
-   * `'decade'`; `value` is the filter value.
-   *
-   * Results are paginated: at most MAX_PAGE_SIZE rows.
+   * Active lyrics in one category. `type` is `'genre'` or `'decade'`; `value`
+   * is the filter value. Paginated, at most MAX_PAGE_SIZE rows.
    */
   async getLyricsByCategory(
-    type: string,
-    value?: string,
+    type: 'genre' | 'decade',
+    value: string,
     limit: number = MAX_PAGE_SIZE,
     offset: number = 0,
   ): Promise<Lyrics[]> {
-    const filterValue = value ?? type;
-    const cacheKey = `${cacheConfig.keys.lyricsByCategory}${type}:${filterValue}`;
+    if (type !== 'genre' && type !== 'decade') {
+      throw new BadRequestException("Category type must be 'genre' or 'decade'");
+    }
+    const { take, skip } = LyricsService.page(limit, offset);
+    const cacheKey = this.namespacedKey(
+      await this.getNamespaceVersion(),
+      `${cacheConfig.keys.lyricsByCategory}${type}:${value}:${take}:${skip}`,
+    );
 
-    return this.getOrLoad(cacheKey, this.cacheTtlMs, async () => {
-      const where: Record<string, unknown> = { isActive: true };
-
-      if (type === 'decade') {
-        const decadeStr = normalizeDecade(filterValue);
-        if (!decadeStr) {
-          throw new BadRequestException(
-            'Invalid decade. Please provide a decade such as 1990 or 1990s',
-          );
-        }
-        where['decade'] = decadeStr;
-      } else {
-        // Default: filter by genre field.
-        where['genre'] = filterValue;
-      }
-
-      const safeLimit = Math.min(Math.max(limit, 1), MAX_PAGE_SIZE);
-      const safeOffset = Math.max(offset, 0);
-
-      return this.lyricsRepository.find({
-        where,
-        relations: ['createdBy'],
-        take: safeLimit,
-        skip: safeOffset,
-      });
-    });
+    return this.getOrLoad(cacheKey, this.cacheTtlMs, () =>
+      this.findLyrics({ [type]: value, limit: take, offset: skip }),
+    );
   }
 
   /**
-   * Admin-only: returns every lyric by an artist regardless of active state.
-   * Searching by artist is searching by answer, so it must never be player-
-   * accessible.
+   * Admin-only: lyrics by an artist regardless of active state, optionally
+   * narrowed by genre/decade and paginated. Searching by artist is searching
+   * by answer, so it must never be player-accessible.
    */
-  async findByArtist(artist: string): Promise<Lyrics[]> {
+  async findByArtist(artist: string, filter: Omit<LyricsQueryFilter, 'artist'> = {}): Promise<Lyrics[]> {
     if (!artist?.trim()) {
       throw new BadRequestException('artist is required');
     }
-
-    return this.lyricsRepository.find({
-      where: { artist: artist.trim() },
-      relations: ['createdBy'],
-      take: MAX_PAGE_SIZE,
-    });
+    return this.findLyrics({ includeInactive: true, ...filter, artist });
   }
 
   /**
-   * Admin-only full-text search across lyric fields (snippet, title, artist).
-   * Results are paginated with limit/offset.
+   * Admin-only case-insensitive search over snippet, title and artist of
+   * active lyrics. Paginated, at most MAX_PAGE_SIZE rows.
    */
-  async searchLyrics(
-    q: string,
-    offset: number = 0,
-    limit: number = 20,
-  ): Promise<Lyrics[]> {
-    if (!q?.trim()) {
+  async searchLyrics(q: string, limit: number = 20, offset: number = 0): Promise<Lyrics[]> {
+    const term = q?.trim();
+    if (!term) {
       throw new BadRequestException('Search query is required');
     }
 
-    const safeLimit = Math.min(Math.max(limit, 1), MAX_PAGE_SIZE);
-    const safeOffset = Math.max(offset, 0);
-    const cacheKey = `${cacheConfig.keys.search}${q}:${safeOffset}:${safeLimit}`;
+    const { take, skip } = LyricsService.page(limit, offset);
+    const cacheKey = this.namespacedKey(
+      await this.getNamespaceVersion(),
+      `${cacheConfig.keys.search}${term.toLowerCase()}:${take}:${skip}`,
+    );
 
-    return this.getOrLoad(cacheKey, cacheConfig.searchTtlMs, async () => {
-      const term = `%${q.trim()}%`;
-      return this.lyricsRepository
-        .createQueryBuilder('lyrics')
-        .leftJoinAndSelect('lyrics.createdBy', 'user')
-        .where('lyrics.lyricSnippet ILIKE :term', { term })
-        .orWhere('lyrics.songTitle ILIKE :term', { term })
-        .orWhere('lyrics.artist ILIKE :term', { term })
+    return this.getOrLoad(cacheKey, cacheConfig.searchTtlMs, () =>
+      this.applyFilters(
+        this.lyricsRepository.createQueryBuilder('lyrics').leftJoinAndSelect('lyrics.createdBy', 'user'),
+        {},
+      )
+        .andWhere(
+          '(lyrics.lyricSnippet ILIKE :term OR lyrics.songTitle ILIKE :term OR lyrics.artist ILIKE :term)',
+          { term: `%${term}%` },
+        )
         .orderBy('lyrics.id', 'ASC')
-        .take(safeLimit)
-        .skip(safeOffset)
-        .getMany();
-    });
+        .take(take)
+        .skip(skip)
+        .getMany(),
+    );
   }
 
   /**
@@ -611,8 +717,10 @@ export class LyricsService {
 
   /**
    * Deactivates every active lyric from one source in a single statement,
-   * e.g. after a rights holder's takedown request. Returns the ids that were
-   * deactivated so the admin can restore individual lyrics later.
+   * e.g. after a rights holder's takedown request. Each row records that it
+   * was withdrawn with its source (R4-081), so the inactive list can tell a
+   * takedown apart from an ordinary removal and restore can ask for an
+   * explicit decision. Returns the ids that were deactivated.
    */
   async deactivateBySource(
     source: string,
@@ -625,7 +733,11 @@ export class LyricsService {
     const result = await this.lyricsRepository
       .createQueryBuilder()
       .update(Lyrics)
-      .set({ isActive: false })
+      .set({
+        isActive: false,
+        deactivationReason: DeactivationReason.SourceWithdrawal,
+        deactivatedAt: new Date(),
+      })
       .where({ source: normalized, isActive: true })
       .returning(['id'])
       .execute();
@@ -691,17 +803,34 @@ export class LyricsService {
   }
 
   /**
-   * Restore a soft-deleted lyric by setting isActive back to true. Throws
-   * ConflictException when the lyric is already active.
+   * Restore a soft-deleted lyric. Only this row changes; other withdrawn
+   * lyrics keep their state and reason. A lyric withdrawn as part of a
+   * source-wide takedown needs an explicit `confirmSourceWithdrawal` so it
+   * isn't brought back by an editor who thinks it was an ordinary removal
+   * (R4-081). Throws ConflictException when the lyric is already active.
    */
-  async restore(id: number): Promise<Lyrics> {
+  async restore(
+    id: number,
+    options: { confirmSourceWithdrawal?: boolean } = {},
+  ): Promise<Lyrics> {
     const lyrics = await this.findOneIncludingInactive(id);
 
     if (lyrics.isActive) {
       throw new ConflictException('Lyrics is already active');
     }
+    if (
+      lyrics.deactivationReason === DeactivationReason.SourceWithdrawal &&
+      !options.confirmSourceWithdrawal
+    ) {
+      throw new ConflictException(
+        `Lyric ${id} was withdrawn with every lyric from source "${lyrics.source}". ` +
+          'Confirm the source withdrawal no longer applies (confirmSourceWithdrawal=true) to restore it.',
+      );
+    }
 
     lyrics.isActive = true;
+    lyrics.deactivationReason = null;
+    lyrics.deactivatedAt = null;
     const restored = await this.lyricsRepository.save(lyrics);
 
     await this.clearCache();
@@ -709,38 +838,9 @@ export class LyricsService {
     return restored;
   }
 
-  async update(
-    id: number,
-    updateLyricsDto: UpdateLyricsDto,
-    user: User,
-  ): Promise<Lyrics> {
-    if (!id || id <= 0) {
-      throw new BadRequestException('Invalid lyrics ID');
-    }
-
-    const lyrics = await this.lyricsRepository.findOne({
-      where: { id, isActive: true },
-      relations: ['createdBy'],
-    });
-
-    if (!lyrics) {
-      throw new NotFoundException('Lyrics not found');
-    }
-
-    Object.assign(lyrics, updateLyricsDto);
-    if ('updatedAt' in lyrics) {
-      (lyrics as unknown as { updatedAt: Date }).updatedAt = new Date();
-    }
-
-    const saved = await this.lyricsRepository.save(lyrics);
-    await this.clearCache();
-
-    return saved;
-  }
-
   /**
-   * Soft-delete a lyric by setting isActive to false. Kept as a distinct
-   * method so the controller's DELETE route has an explicit entry point.
+   * Soft-delete a lyric by setting isActive to false, recording that it was
+   * removed individually rather than withdrawn with its source.
    */
   async remove(id: number): Promise<void> {
     if (!id || id <= 0) {
@@ -756,119 +856,11 @@ export class LyricsService {
     }
 
     lyrics.isActive = false;
+    lyrics.deactivationReason = DeactivationReason.Removed;
+    lyrics.deactivatedAt = new Date();
     await this.lyricsRepository.save(lyrics);
 
     await this.clearCache();
-  }
-
-  /**
-   * Return one random active lyric, optionally narrowed by genre and decade.
-   * The result is cached briefly so a burst of requests does not hammer the
-   * database.
-   */
-  async getRandomLyrics(
-    genre?: string,
-    decade?: number | string,
-  ): Promise<Lyrics> {
-    const version = await this.getNamespaceVersion();
-    const cacheKey = this.namespacedKey(
-      version,
-      `${cacheConfig.keys.random}${genre ?? 'any'}:${decade ?? 'any'}`,
-    );
-
-    return this.getOrLoad(cacheKey, this.cacheTtlMs, async () => {
-      const query = this.lyricsRepository
-        .createQueryBuilder('lyrics')
-        .where('lyrics.isActive = :isActive', { isActive: true });
-
-      if (genre) {
-        const validGenres = Object.values(Genre);
-        if (!validGenres.includes(genre as Genre)) {
-          throw new BadRequestException(
-            `Invalid genre. Valid genres are: ${validGenres.join(', ')}`,
-          );
-        }
-        query.andWhere('lyrics.genre = :genre', { genre });
-      }
-
-      if (decade !== undefined && decade !== null && decade !== '') {
-        const decadeStr = normalizeDecade(decade.toString());
-        if (!decadeStr) {
-          throw new BadRequestException(
-            'Invalid decade. Please provide a decade such as 1990 or 1990s',
-          );
-        }
-        query.andWhere('lyrics.decade = :decade', { decade: decadeStr });
-      }
-
-      const lyrics = await query.orderBy('RANDOM()').limit(1).getOne();
-
-      if (!lyrics) {
-        throw new NotFoundException('No lyrics found matching criteria');
-      }
-
-      return lyrics;
-    });
-  }
-
-  /**
-   * Return every active lyric in one genre, capped at MAX_PAGE_SIZE.
-   */
-  async getLyricsByCategory(genre: string): Promise<Lyrics[]> {
-    const validGenres = Object.values(Genre);
-    if (!validGenres.includes(genre as Genre)) {
-      throw new BadRequestException(
-        `Invalid genre. Valid genres are: ${validGenres.join(', ')}`,
-      );
-    }
-
-    const version = await this.getNamespaceVersion();
-    const cacheKey = this.namespacedKey(
-      version,
-      `${cacheConfig.keys.category}${genre}`,
-    );
-
-    return this.getOrLoad(cacheKey, this.cacheTtlMs, async () =>
-      this.lyricsRepository.find({
-        where: { genre: genre as Genre, isActive: true },
-        order: { id: 'ASC' },
-        take: MAX_PAGE_SIZE,
-      }),
-    );
-  }
-
-  /**
-   * Case-insensitive search over title and artist, capped at MAX_PAGE_SIZE.
-   */
-  async searchLyrics(
-    query: string,
-    limit: number = MAX_PAGE_SIZE,
-    offset: number = 0,
-  ): Promise<Lyrics[]> {
-    const term = query?.trim();
-    if (!term) {
-      throw new BadRequestException('Search query is required');
-    }
-
-    const version = await this.getNamespaceVersion();
-    const cacheKey = this.namespacedKey(
-      version,
-      `${cacheConfig.keys.search}${term.toLowerCase()}:${limit}:${offset}`,
-    );
-
-    return this.getOrLoad(cacheKey, this.cacheTtlMs, async () =>
-      this.lyricsRepository
-        .createQueryBuilder('lyrics')
-        .where('lyrics.isActive = :isActive', { isActive: true })
-        .andWhere(
-          '(LOWER(lyrics.songTitle) LIKE :term OR LOWER(lyrics.artist) LIKE :term)',
-          { term: `%${term.toLowerCase()}%` },
-        )
-        .orderBy('lyrics.id', 'ASC')
-        .take(Math.min(Math.max(limit, 1), MAX_PAGE_SIZE))
-        .skip(Math.max(offset, 0))
-        .getMany(),
-    );
   }
 
   /**
@@ -885,108 +877,145 @@ export class LyricsService {
   }
 
   /**
-   * Return every lyric by one artist, regardless of active state. Used by the
-   * admin import to reconcile an artist's catalogue.
-   */
-  async findByArtist(artist: string): Promise<Lyrics[]> {
-    const normalized = artist?.trim();
-    if (!normalized) {
-      throw new BadRequestException('artist is required');
-    }
-
-    return this.lyricsRepository.find({
-      where: { artist: normalized },
-      order: { id: 'ASC' },
-    });
-  }
-
-  /**
-   * Return the subset of (artist, title) pairs that already exist. Used by the
-   * R2-87 import to skip duplicates before inserting.
+   * Return the catalogue keys (see catalog-key.ts) among `keys` that already
+   * exist. Used by the import preview to split rows into creates and
+   * updates; bulkUpsert makes the final call inside its transaction.
    */
   async findExistingKeys(
-    keys: Array<{ artist: string; title: string }>,
-  ): Promise<Array<{ artist: string; title: string }>> {
-    if (!keys || keys.length === 0) {
-      return [];
-    }
-
-    const artists = Array.from(
-      new Set(keys.map((k) => k.artist?.trim()).filter(Boolean)),
+    keys: Array<{ artist: string; songTitle: string }>,
+  ): Promise<Set<string>> {
+    const wanted = Array.from(
+      new Set((keys ?? []).map((k) => catalogKey(k.artist, k.songTitle))),
     );
-    if (artists.length === 0) {
-      return [];
+    if (wanted.length === 0) {
+      return new Set();
     }
 
     const existing = await this.lyricsRepository.find({
-      where: { artist: In(artists) },
-      select: ['artist', 'songTitle'],
+      where: { catalogKey: In(wanted) },
+      select: ['catalogKey'],
     });
 
-    const existingSet = new Set(
-      existing.map((row) => `${row.artist}\u0000${row.songTitle}`),
-    );
-
-    return keys
-      .map((k) => ({ artist: k.artist?.trim(), title: k.title?.trim() }))
-      .filter((k) => existingSet.has(`${k.artist}\u0000${k.title}`));
+    return new Set(existing.map((row) => row.catalogKey as string));
   }
 
   /**
-   * Insert many lyrics in a single transaction. Used by the R2-87 import so a
-   * partial failure leaves no half-imported catalogue behind.
+   * Run the import normalizers on one row without writing anything (R4-080).
+   * Returns field-specific problems; an empty list means bulkUpsert will
+   * accept the row. The admin import preview and bulkUpsert share this, so a
+   * row that passes the preview is stored exactly the same way later.
+   */
+  previewImportRow(item: CreateLyricsDto): ImportFieldError[] {
+    const errors: ImportFieldError[] = [];
+    const lyricSnippet = LyricsService.deriveSnippet(item);
+
+    if (!lyricSnippet) {
+      errors.push({ field: 'lyricSnippet', message: 'Either lyricSnippet or content must be provided' });
+    } else if (snippetLength(lyricSnippet) > MAX_LYRIC_SNIPPET_LENGTH) {
+      errors.push({
+        field: 'lyricSnippet',
+        message: `must be at most ${MAX_LYRIC_SNIPPET_LENGTH} characters (got ${snippetLength(lyricSnippet)})`,
+      });
+    }
+    if (item.decade !== undefined && item.decade !== null && !normalizeDecade(item.decade.toString())) {
+      errors.push({ field: 'decade', message: 'must be a decade such as 1990 or 1990s' });
+    }
+    if (item.genre && !Object.values(Genre).includes(item.genre as Genre)) {
+      errors.push({ field: 'genre', message: `must be one of: ${Object.values(Genre).join(', ')}` });
+    }
+
+    return errors;
+  }
+
+  /**
+   * Import many lyrics in one transaction (R2-87, R4-079). Rows are matched
+   * on their catalogue key: a new key is inserted, a known key is updated
+   * when something changed and skipped when nothing did (or always, in
+   * create-only mode). Replaying a file therefore leaves the song count as
+   * it was, and duplicate keys within one batch collapse onto one row.
+   *
+   * Imports take an advisory lock, so two overlapping files run one after
+   * the other and the second sees the first's rows: one row per key.
+   * Every row is validated before the transaction starts.
    */
   async bulkUpsert(
     items: CreateLyricsDto[],
     user?: User,
-  ): Promise<Lyrics[]> {
+    mode: BulkUpsertMode = 'upsert',
+  ): Promise<BulkUpsertResult> {
+    const result: BulkUpsertResult = { inserted: 0, updated: 0, skipped: 0, rows: [] };
     if (!items || items.length === 0) {
-      return [];
+      return result;
     }
 
-    const saved = await this.dataSource.transaction(async (manager) => {
-      const repository = manager.getRepository(Lyrics);
-      const entities = items.map((item) => {
-        const lyricSnippet =
-          item.lyricSnippet?.trim() ||
-          (item.content ?? '').slice(0, MAX_LYRIC_SNIPPET_LENGTH).trim();
-
-        this.assertSnippetWithinLimit(lyricSnippet);
-        if (!lyricSnippet) {
-          throw new BadRequestException(
-            'Either lyricSnippet or content must be provided',
-          );
-        }
-
-        const fields = { ...item };
-        delete fields.content;
-
-        return repository.create({
-          ...fields,
-          content: null,
-          lyricSnippet,
-          addedBy: user?.id ?? null,
-          decade: item.decade
-            ? normalizeDecade(item.decade.toString())
-            : item.decade,
-          createdBy: user,
-        });
-      });
-
-      return repository.save(entities);
+    const normalized = items.map((item, index) => {
+      const errors = this.previewImportRow(item);
+      if (errors.length > 0) {
+        throw new BadRequestException(
+          `Item ${index + 1}: ${errors.map((e) => `${e.field} ${e.message}`).join('; ')}`,
+        );
+      }
+      return this.normalizeLyricFields(item);
     });
 
-    await this.clearCache();
+    await this.dataSource.transaction(async (manager) => {
+      await manager.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('lyrics-import', 0))",
+      );
+      const repository = manager.getRepository(Lyrics);
+      const keys = Array.from(new Set(normalized.map((f) => f.catalogKey as string)));
+      const existing = await repository.find({
+        where: { catalogKey: In(keys) },
+        order: { id: 'ASC' },
+      });
+      const byKey = new Map<string, Lyrics>();
+      for (const row of existing) {
+        if (!byKey.has(row.catalogKey as string)) byKey.set(row.catalogKey as string, row);
+      }
 
-    return saved;
+      for (const [index, fields] of normalized.entries()) {
+        const key = fields.catalogKey as string;
+        const current = byKey.get(key);
+        if (!current) {
+          const created = await repository.save(
+            repository.create({
+              ...fields,
+              addedBy: user?.id ?? null,
+              createdBy: user,
+            }),
+          );
+          byKey.set(key, created);
+          result.inserted++;
+          result.rows.push({ index, status: 'inserted', id: created.id });
+        } else if (mode === 'create-only' || !LyricsService.importChanges(current, fields)) {
+          result.skipped++;
+          result.rows.push({ index, status: 'skipped', id: current.id });
+        } else {
+          Object.assign(current, fields);
+          await repository.save(current);
+          result.updated++;
+          result.rows.push({ index, status: 'updated', id: current.id });
+        }
+      }
+    });
+
+    if (result.inserted > 0 || result.updated > 0) {
+      await this.clearCache();
+    }
+
+    return result;
   }
 
+  /**
+   * The one patch implementation (R4-078). Fields are normalised exactly as
+   * on create; validation runs before the entity is touched, so an invalid
+   * snippet leaves both the row and the cache unchanged.
+   */
   async update(
     id: number,
     updateLyricsDto: UpdateLyricsDto,
     user: User,
   ): Promise<Lyrics> {
-    // Validate ID
     if (!id || id <= 0) {
       throw new BadRequestException('Invalid lyrics ID');
     }
@@ -1000,19 +1029,9 @@ export class LyricsService {
       throw new NotFoundException('Lyrics not found');
     }
 
-
-    // Optional: Check if user is admin or creator
-    // if (lyrics.createdBy.id !== user.id && !user.isAdmin) {
-    //   throw new ForbiddenException('You can only update your own lyrics');
-    // }
-
-    // Update lyrics with new data
-    Object.assign(lyrics, updateLyricsDto);
+    const fields = this.normalizeLyricFields(updateLyricsDto, lyrics);
+    Object.assign(lyrics, fields);
     lyrics.updatedAt = new Date();
-
-    if (updateLyricsDto.decade) {
-      lyrics.decade = normalizeDecade(updateLyricsDto.decade.toString());
-    }
 
     const updated = await this.lyricsRepository.save(lyrics);
 
