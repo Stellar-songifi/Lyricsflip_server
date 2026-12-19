@@ -156,32 +156,6 @@ export class LyricsService {
   }
 
   /**
-   * Read-through cache helper. Loads the value with `loader` on a miss and
-   * stores it under `key` for `ttlMs`. A read that started before an
-   * invalidation must not repopulate the cache with stale data, so the
-   * generation is captured before loading and compared before writing.
-   */
-  private async getOrLoad<T>(
-    key: string,
-    ttlMs: number,
-    loader: () => Promise<T>,
-  ): Promise<T> {
-    const cached = await this.cacheManager.get<T>(key);
-    if (cached !== undefined && cached !== null) {
-      return cached;
-    }
-
-    const generation = this.cacheGeneration;
-    const value = await loader();
-
-    if (generation === this.cacheGeneration) {
-      await this.cacheManager.set(key, value, ttlMs);
-    }
-
-    return value;
-  }
-
-  /**
    * Reject snippets that exceed the content policy limit. Full lyric text is
    * never served to players, so the snippet is the only lyric surface and it
    * must stay short.
@@ -269,27 +243,22 @@ export class LyricsService {
 
   /**
    * Cache statistics for the admin dashboard: how many live entries remain,
-   * broken down by type.
+   * broken down by type. Counts the keys this instance tracked (see
+   * setTracked); namespaced keys are classified by their suffix.
    */
   async getCacheStats(): Promise<LyricsCacheStats> {
     const live = this.liveKeys();
-    const keysByType = {
-      lyrics: 0,
-      random: 0,
-      category: 0,
-      search: 0,
-    };
+    const keysByType = { lyrics: 0, random: 0, category: 0, search: 0 };
+    const { keys } = cacheConfig;
+
     for (const key of live) {
-      if (key.startsWith(cacheConfig.keys.lyrics) || key.includes(':lyrics:')) {
-        keysByType.lyrics += 1;
-      } else if (key.startsWith(cacheConfig.keys.randomLyrics)) {
-        keysByType.random += 1;
-      } else if (key.startsWith(cacheConfig.keys.lyricsByCategory)) {
-        keysByType.category += 1;
-      } else if (key.startsWith(cacheConfig.keys.search)) {
-        keysByType.search += 1;
-      }
+      const suffix = key.replace(/^lyrics:v\d+:/, '');
+      if (suffix.startsWith(keys.randomLyrics)) keysByType.random += 1;
+      else if (suffix.startsWith(keys.lyricsByCategory)) keysByType.category += 1;
+      else if (suffix.startsWith(keys.search)) keysByType.search += 1;
+      else if (suffix.startsWith(keys.lyrics)) keysByType.lyrics += 1;
     }
+
     return { keys: live.length, keysByType, ttlMs: this.cacheTtlMs };
   }
 
@@ -316,96 +285,6 @@ export class LyricsService {
     }
 
     return value;
-  }
-
-  /**
-   * Public alias for {@link clearCache}. Exposed so admin flows and tests can
-   * drop every lyric cache entry without reaching into a private method.
-   */
-  async invalidateCache(): Promise<void> {
-    await this.clearCache();
-  }
-
-  /**
-   * Report how many lyric cache entries exist and their TTL. Keys are counted
-   * by type so operators can see which caches dominate the store.
-   */
-  async getCacheStats(): Promise<LyricsCacheStats> {
-    const version = await this.getNamespaceVersion();
-    const prefix = `lyrics:v${version}:`;
-    const keysByType = { lyrics: 0, random: 0, category: 0, search: 0 };
-
-    const store = this.cacheManager as unknown as {
-      store?: { keys?: (pattern?: string) => Promise<string[]> };
-    };
-    const allKeys =
-      typeof store.store?.keys === 'function'
-        ? await store.store.keys(`${prefix}*`)
-        : [];
-
-    for (const key of allKeys) {
-      const suffix = key.slice(prefix.length);
-      if (suffix.startsWith(cacheConfig.keys.lyrics)) {
-        keysByType.lyrics += 1;
-      } else if (suffix.startsWith(cacheConfig.keys.random)) {
-        keysByType.random += 1;
-      } else if (suffix.startsWith(cacheConfig.keys.category)) {
-        keysByType.category += 1;
-      } else if (suffix.startsWith(cacheConfig.keys.search)) {
-        keysByType.search += 1;
-      }
-    }
-
-    return {
-      keys: allKeys.length,
-      keysByType,
-      ttlMs: this.cacheTtlMs,
-    };
-  }
-
-  /**
-   * Public alias for {@link clearCache}. Exposed so admin flows and tests can
-   * drop every lyric cache entry without reaching into a private method.
-   */
-  async invalidateCache(): Promise<void> {
-    await this.clearCache();
-  }
-
-  /**
-   * Report how many lyric cache entries exist and their TTL. Keys are counted
-   * by type so operators can see which caches dominate the store.
-   */
-  async getCacheStats(): Promise<LyricsCacheStats> {
-    const version = await this.getNamespaceVersion();
-    const prefix = `lyrics:v${version}:`;
-    const keysByType = { lyrics: 0, random: 0, category: 0, search: 0 };
-
-    const store = this.cacheManager as unknown as {
-      store?: { keys?: (pattern?: string) => Promise<string[]> };
-    };
-    const allKeys =
-      typeof store.store?.keys === 'function'
-        ? await store.store.keys(`${prefix}*`)
-        : [];
-
-    for (const key of allKeys) {
-      const suffix = key.slice(prefix.length);
-      if (suffix.startsWith(cacheConfig.keys.lyrics)) {
-        keysByType.lyrics += 1;
-      } else if (suffix.startsWith(cacheConfig.keys.random)) {
-        keysByType.random += 1;
-      } else if (suffix.startsWith(cacheConfig.keys.category)) {
-        keysByType.category += 1;
-      } else if (suffix.startsWith(cacheConfig.keys.search)) {
-        keysByType.search += 1;
-      }
-    }
-
-    return {
-      keys: allKeys.length,
-      keysByType,
-      ttlMs: this.cacheTtlMs,
-    };
   }
 
   async create(createLyricsDto: CreateLyricsDto, user: User): Promise<Lyrics> {
