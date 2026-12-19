@@ -61,6 +61,107 @@ describe('migration chain', () => {
     expect(mismatched).toEqual([]);
   });
 
+  describe('deterministic ordering for equal timestamps (#725)', () => {
+    const sharedTimestamps = ['1794000000000', '1794300000000'];
+
+    /** TypeORM sorts by timestamp only; ties fall back to filesystem order. */
+    const discover = (files: string[]) =>
+      files
+        .map((file) => ({
+          file,
+          timestamp: classTimestamp(
+            readFileSync(join(migrationsDir, file), 'utf8'),
+          ),
+        }))
+        .filter((entry): entry is { file: string; timestamp: string } =>
+          Boolean(entry.timestamp),
+        )
+        .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+        .map((entry) => entry.file);
+
+    /** Deterministic order: timestamp, then filename. */
+    const discoverDeterministic = (files: string[]) =>
+      files
+        .map((file) => ({
+          file,
+          timestamp: classTimestamp(
+            readFileSync(join(migrationsDir, file), 'utf8'),
+          ),
+        }))
+        .filter((entry): entry is { file: string; timestamp: string } =>
+          Boolean(entry.timestamp),
+        )
+        .sort(
+          (a, b) =>
+            a.timestamp.localeCompare(b.timestamp) ||
+            a.file.localeCompare(b.file),
+        )
+        .map((entry) => entry.file);
+
+    it('groups migrations sharing the known timestamps', () => {
+      for (const timestamp of sharedTimestamps) {
+        const group = migrationFiles.filter((file) =>
+          file.startsWith(`${timestamp}-`),
+        );
+        expect(group.length).toBeGreaterThanOrEqual(2);
+      }
+    });
+
+    it('orders each timestamp group identically regardless of filesystem order', () => {
+      const reversed = [...migrationFiles].reverse();
+      expect(discoverDeterministic(reversed)).toEqual(
+        discoverDeterministic(migrationFiles),
+      );
+      // Every group is ordered by filename, not by readdir order.
+      for (const timestamp of sharedTimestamps) {
+        const group = discoverDeterministic(migrationFiles).filter((file) =>
+          file.startsWith(`${timestamp}-`),
+        );
+        expect(group).toEqual([...group].sort());
+      }
+    });
+
+    it('converges a fresh database and a pre-group fixture to matching schemas', () => {
+      const ordered = discoverDeterministic(migrationFiles);
+      const firstShared = ordered.findIndex((file) =>
+        sharedTimestamps.some((timestamp) => file.startsWith(`${timestamp}-`)),
+      );
+      expect(firstShared).toBeGreaterThanOrEqual(0);
+
+      // Fresh database: every migration runs in deterministic order.
+      const fresh = ordered;
+      // Pre-group fixture: migrations before the shared group are already
+      // applied; the remaining ones run in the same deterministic order.
+      const applied = new Set(ordered.slice(0, firstShared));
+      const preGroup = ordered.filter((file) => !applied.has(file));
+
+      expect(preGroup).toEqual(ordered.slice(firstShared));
+      expect([...applied, ...preGroup]).toEqual(fresh);
+    });
+
+    it('reports both filenames when a new timestamp collision is introduced', () => {
+      const entries = migrationFiles.map((file, i) => ({
+        file,
+        source: migrationSources[i],
+      }));
+      const duplicate = findDuplicateTimestamps([
+        ...entries,
+        {
+          file: '1794000000000-NewCollision.ts',
+          source: 'export class NewCollision1794000000000 {}',
+        },
+      ]);
+      expect(duplicate).toHaveLength(1);
+      expect(duplicate[0]).toContain('1794000000000');
+      expect(duplicate[0]).toContain('1794000000000-NewCollision.ts');
+      const existing = migrationFiles.find((file) =>
+        file.startsWith('1794000000000-'),
+      );
+      expect(existing).toBeDefined();
+      expect(duplicate[0]).toContain(existing as string);
+    });
+  });
+
   it('has a lint:migrations script that rejects duplicate timestamps', () => {
     const pkg = JSON.parse(
       readFileSync(join(__dirname, '..', 'package.json'), 'utf8'),

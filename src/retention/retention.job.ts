@@ -13,8 +13,10 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * Enforces the personal-data retention periods in docs/DATA_ARCHIVING.md
  * that are not already enforced elsewhere:
  *
- *   - audit_logs.ip is cleared after AUDIT_IP_RETENTION_DAYS (default 90).
- *     The audit rows themselves are kept.
+ *   - audit_logs.ip is expired after AUDIT_IP_RETENTION_DAYS (default 90).
+ *     audit_logs is append-only (enforced by a trigger), so the IP is stored
+ *     in the mutable audit_log_ips side table and deleted there; the audit
+ *     event itself is kept intact.
  *   - game_history rows older than GAME_HISTORY_RETENTION_DAYS (default 730)
  *     are moved to game_history_archive.
  *
@@ -47,9 +49,14 @@ export class RetentionJob {
 
   async clearAuditIps(): Promise<number> {
     const cutoff = this.cutoff('AUDIT_IP_RETENTION_DAYS', 90);
+    // audit_logs is append-only, so the identifying IP lives in the mutable
+    // audit_log_ips side table. Deleting the side-table row expires the IP
+    // while leaving the audit event untouched.
     const [, affected] = await this.dataSource.query(
-      `UPDATE "audit_logs" SET "ip" = NULL
-        WHERE "ip" IS NOT NULL AND "timestamp" < $1`,
+      `DELETE FROM "audit_log_ips"
+        WHERE "audit_log_id" IN (
+          SELECT "id" FROM "audit_logs" WHERE "timestamp" < $1
+        )`,
       [cutoff],
     );
     return Number(affected ?? 0);
