@@ -37,9 +37,21 @@ export interface OnChainPot {
   stake: Stroops;
   fundedA: boolean;
   fundedB: boolean;
+  /** Whether player A has already reclaimed their stake via `claim_refund`. */
+  claimedA: boolean;
+  /** Whether player B has already reclaimed their stake via `claim_refund`. */
+  claimedB: boolean;
   status: PotStatus;
   /** Ledger after which a player may reclaim their own stake via `claim_refund`. */
   deadlineLedger: number;
+}
+
+/** Per-participant claim progress, independent of the pot's overall status. */
+export interface ClaimProgress {
+  playerA: boolean;
+  playerB: boolean;
+  /** Amount the caller can still reclaim, or `0` when nothing is outstanding. */
+  remainingAmount: Stroops;
 }
 
 /**
@@ -257,21 +269,42 @@ export class EscrowContractService {
         return null;
       }
 
-      return {
-        playerA: String(raw.player_a),
-        playerB: String(raw.player_b),
-        stake: String(raw.stake),
-        fundedA: Boolean(raw.funded_a),
-        fundedB: Boolean(raw.funded_b),
-        status: String(raw.status) as PotStatus,
-        deadlineLedger: Number(raw.deadline_ledger ?? 0),
-      };
+      return decodePot(raw);
     } catch (error) {
       this.logger.warn(
         `Could not read pot for session ${sessionId}: ${(error as Error).message}`,
       );
       return null;
     }
+  }
+
+  /**
+   * Projects the caller's remaining claim into the wager view.
+   *
+   * Claim progress is tracked per participant so that, after one player has
+   * called `claim_refund`, the other still sees their own outstanding amount
+   * even though the pot's overall status has not changed.
+   */
+  getClaimProgress(pot: OnChainPot, callerAddress: string): ClaimProgress {
+    const isPlayerA = callerAddress === pot.playerA;
+    const isPlayerB = callerAddress === pot.playerB;
+
+    if (!isPlayerA && !isPlayerB) {
+      return {
+        playerA: pot.claimedA,
+        playerB: pot.claimedB,
+        remainingAmount: '0',
+      };
+    }
+
+    const claimed = isPlayerA ? pot.claimedA : pot.claimedB;
+    const funded = isPlayerA ? pot.fundedA : pot.fundedB;
+
+    return {
+      playerA: pot.claimedA,
+      playerB: pot.claimedB,
+      remainingAmount: claimed || !funded ? '0' : pot.stake,
+    };
   }
 
   /** Reads a player's balance of the staking token. */
@@ -362,6 +395,39 @@ function addressToScVal(address: string): xdr.ScVal {
 
 function amountToScVal(amount: Stroops): xdr.ScVal {
   return nativeToScVal(toBigInt(amount), { type: 'i128' });
+}
+
+function requireField(
+  raw: Record<string, unknown>,
+  field: string,
+): unknown {
+  if (!(field in raw) || raw[field] === undefined || raw[field] === null) {
+    throw new Error(
+      `Escrow contract interface drift: required field "${field}" is missing from get_pot response`,
+    );
+  }
+  return raw[field];
+}
+
+function decodePot(raw: Record<string, unknown>): OnChainPot {
+  const status = String(requireField(raw, 'status'));
+  if (!Object.values(PotStatus).includes(status as PotStatus)) {
+    throw new Error(
+      `Escrow contract interface drift: unknown PotStatus variant "${status}"`,
+    );
+  }
+
+  return {
+    playerA: String(requireField(raw, 'player_a')),
+    playerB: String(requireField(raw, 'player_b')),
+    stake: String(requireField(raw, 'stake')),
+    fundedA: Boolean(requireField(raw, 'funded_a')),
+    fundedB: Boolean(requireField(raw, 'funded_b')),
+    claimedA: Boolean(requireField(raw, 'claimed_a')),
+    claimedB: Boolean(requireField(raw, 'claimed_b')),
+    status: status as PotStatus,
+    deadlineLedger: Number(requireField(raw, 'deadline_ledger')),
+  };
 }
 
 function decodeBalance(balance: unknown): Stroops {

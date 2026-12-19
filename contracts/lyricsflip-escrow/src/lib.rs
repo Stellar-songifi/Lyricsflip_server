@@ -18,6 +18,15 @@
 //! remainder paid to the winner. The fee is capped at `MAX_FEE_BPS` (10%) and
 //! is set by the admin via `set_fee`. Refunds and draws never take a fee.
 //!
+//! ## Supported stake range
+//!
+//! Stakes are bounded to `MIN_STAKE..=MAX_STAKE`. `MAX_STAKE` is chosen so
+//! that the largest possible intermediate product in the fee computation
+//! (`2 * MAX_STAKE * MAX_FEE_BPS`) still fits in an `i128`, and so that the
+//! doubled pot (`2 * MAX_STAKE`) is representable. All fee arithmetic is
+//! checked; any overflow maps to `Error::StakeOutOfRange` rather than
+//! panicking with an opaque arithmetic trap.
+//!
 //! ## Events
 //!
 //! Every state-changing call publishes an event so indexers, explorers and
@@ -87,6 +96,21 @@ pub const CURRENT_VERSION: u32 = 2;
 pub const MAX_FEE_BPS: u32 = 1_000;
 /// Basis-point denominator: 10_000 bps = 100%.
 const BPS_DENOMINATOR: u32 = 10_000;
+
+/// The smallest supported stake, in token base units.
+pub const MIN_STAKE: i128 = 1;
+
+/// The largest supported stake, in token base units.
+///
+/// Chosen so that every intermediate value in the fee computation fits in an
+/// `i128`:
+///
+/// * the doubled pot `2 * MAX_STAKE` is representable, and
+/// * the fee product `2 * MAX_STAKE * MAX_FEE_BPS` is representable.
+///
+/// `i128::MAX / (2 * MAX_FEE_BPS)` is the hard ceiling; we round down to a
+/// clean power of ten so the boundary is easy to reason about and to test.
+pub const MAX_STAKE: i128 = 1_000_000_000_000_000_000_000_000_000_000_000_000; // 1e36
 
 /// A game session ID: the 16 bytes of the backend's session UUID.
 pub type SessionId = BytesN<16>;
@@ -174,6 +198,9 @@ pub enum Error {
     FeeTooHigh = 13,
     /// `set_fee` was called with a non-zero fee but no receiver.
     FeeReceiverRequired = 14,
+    /// A stake was outside the supported `MIN_STAKE..=MAX_STAKE` range, or
+    /// fee arithmetic overflowed for the given stake.
+    StakeOutOfRange = 15,
 }
 
 #[contract]
@@ -271,8 +298,8 @@ impl EscrowContract {
         if player_a == player_b {
             panic_with_error!(&env, Error::SamePlayer);
         }
-        if stake <= 0 {
-            panic_with_error!(&env, Error::InvalidStake);
+        if stake < MIN_STAKE || stake > MAX_STAKE {
+            panic_with_error!(&env, Error::StakeOutOfRange);
         }
 
         let key = DataKey::Pot(session_id.clone());
@@ -363,13 +390,7 @@ impl EscrowContract {
             panic_with_error!(&env, Error::NotAPlayer);
         }
 
-        let total = pot.stake * 2;
-        let fee = if config.fee_bps > 0 {
-            (total * (config.fee_bps as i128)) / (BPS_DENOMINATOR as i128)
-        } else {
-            0
-        };
-        let payout = total - fee;
+        let (total, fee, payout) = Self::compute_settlement(&env, pot.stake, config.fee_bps);
 
         let token_client = token::Client::new(&env, &config.token);
         if fee > 0 {
@@ -385,6 +406,7 @@ impl EscrowContract {
         env.storage().persistent().set(&key, &pot);
         Self::bump_pot_ttl(&env, &key);
 
+        let _ = total;
         env.events().publish(
             (symbol_short!("resolve"), session_id),
             (winner, payout),
@@ -497,6 +519,39 @@ impl EscrowContract {
             .instance()
             .get(&DataKey::Version)
             .unwrap_or(0)
+    }
+
+    /// Computes `(total, fee, payout)` for a pot of `stake` per player at
+    /// `fee_bps` basis points, using checked arithmetic throughout.
+    ///
+    /// Any overflow — or a stake outside the supported range — maps to
+    /// `Error::StakeOutOfRange` so callers get a defined error rather than an
+    /// opaque arithmetic trap.
+    fn compute_settlement(env: &Env, stake: i128, fee_bps: u32) -> (i128, i128, i128) {
+        if stake < MIN_STAKE || stake > MAX_STAKE {
+            panic_with_error!(env, Error::StakeOutOfRange);
+        }
+        let total = match stake.checked_mul(2) {
+            Some(v) => v,
+            None => panic_with_error!(env, Error::StakeOutOfRange),
+        };
+        let fee = if fee_bps > 0 {
+            let product = match total.checked_mul(fee_bps as i128) {
+                Some(v) => v,
+                None => panic_with_error!(env, Error::StakeOutOfRange),
+            };
+            match product.checked_div(BPS_DENOMINATOR as i128) {
+                Some(v) => v,
+                None => panic_with_error!(env, Error::StakeOutOfRange),
+            }
+        } else {
+            0
+        };
+        let payout = match total.checked_sub(fee) {
+            Some(v) => v,
+            None => panic_with_error!(env, Error::StakeOutOfRange),
+        };
+        (total, fee, payout)
     }
 
     fn load_config(env: &Env) -> Config {

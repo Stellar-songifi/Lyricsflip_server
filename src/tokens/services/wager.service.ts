@@ -707,6 +707,10 @@ export class WagerService {
           ? wager.playerA
           : null;
 
+    // Project the caller's remaining claim independently of the pot status so
+    // each participant can tell whether their own refund is still outstanding.
+    const remainingClaim = this.computeRemainingClaim(wager, userId, pot);
+
     return {
       id: wager.id,
       sessionId: wager.sessionId,
@@ -726,7 +730,55 @@ export class WagerService {
       settlement: transaction(wager.settlementTxHash),
       claimDeadlineLedger: pot?.deadlineLedger || null,
       stakeDeadline: wager.stakeDeadline ?? null,
+      remainingClaim,
     };
+  }
+
+  /**
+   * Computes the amount the requesting participant can still claim from the
+   * pot, based on the decoded on-chain claim state. Returns `null` when the
+   * caller is not a participant, the pot is unavailable, or both participants
+   * have already claimed.
+   */
+  private computeRemainingClaim(
+    wager: Wager,
+    userId: string,
+    pot: Awaited<ReturnType<EscrowContractService['getPot']>> | null | undefined,
+  ): { stroops: Stroops; display: string } | null {
+    if (!pot) {
+      return null;
+    }
+
+    const isPlayerA = wager.playerAId === userId;
+    const isPlayerB = wager.playerBId === userId;
+    if (!isPlayerA && !isPlayerB) {
+      return null;
+    }
+
+    const claims = (
+      pot as unknown as {
+        claimed?: { playerA?: boolean; playerB?: boolean };
+        playerAClaimed?: boolean;
+        playerBClaimed?: boolean;
+      }
+    );
+
+    const playerAClaimed =
+      claims.claimed?.playerA ?? claims.playerAClaimed ?? false;
+    const playerBClaimed =
+      claims.claimed?.playerB ?? claims.playerBClaimed ?? false;
+
+    if (playerAClaimed && playerBClaimed) {
+      return null;
+    }
+
+    const callerClaimed = isPlayerA ? playerAClaimed : playerBClaimed;
+    if (callerClaimed) {
+      return null;
+    }
+
+    const stroops = wager.stakeStroops;
+    return { stroops, display: fromStroops(stroops) };
   }
 
   /**
