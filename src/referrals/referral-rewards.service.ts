@@ -3,6 +3,7 @@ import { Cron } from '@nestjs/schedule';
 import { DataSource, EntityManager } from 'typeorm';
 
 const QUALIFYING_LYRICS = 10;
+const SAFETY_WINDOW_SECONDS = 60;
 
 export async function recordReferralRound(
   manager: EntityManager,
@@ -32,6 +33,25 @@ export async function recordReferralRound(
       readingFloorMs,
     ],
   );
+  // Mark the referral as changed so the next reconciliation tick evaluates it.
+  await manager.query(
+    `UPDATE referral_candidates
+     SET "dirtyAt" = now()
+     WHERE "referredId" = $1`,
+    [round.userId],
+  );
+}
+
+export async function markReferralVerified(
+  manager: EntityManager,
+  userId: string,
+): Promise<void> {
+  await manager.query(
+    `UPDATE referral_candidates
+     SET "dirtyAt" = now()
+     WHERE "referredId" = $1`,
+    [userId],
+  );
 }
 
 @Injectable()
@@ -44,29 +64,57 @@ export class ReferralRewardsService {
    */
   @Cron('*/30 * * * * *', { waitForCompletion: true })
   async awardEligibleReferrals(): Promise<void> {
+    // Only evaluate candidates that were marked dirty by verification or a
+    // qualifying play, plus a small safety window for missed markers.
     await this.dataSource.query(
-      `INSERT INTO referral_rewards ("referredId", "referrerId")
+      `WITH candidates AS (
+         SELECT c."referredId"
+         FROM referral_candidates c
+         JOIN users player ON player.id = c."referredId"
+         JOIN users referrer ON referrer.id = player."referredBy"
+         WHERE c."dirtyAt" IS NOT NULL
+           AND c."dirtyAt" >= now() - ($2 || ' seconds')::interval
+           AND player."emailVerifiedAt" IS NOT NULL
+           AND player."isActive" AND referrer."isActive"
+           AND NOT EXISTS (
+             SELECT 1 FROM referral_rewards WHERE "referredId" = player.id
+           )
+       ),
+       evidence AS (
+         SELECT r."userId",
+           count(DISTINCT r."lyricId") FILTER (
+             WHERE r."correctInTime" AND r."elapsedMs" >= r."readingFloorMs"
+           ) AS qualifying,
+           count(*) FILTER (
+             WHERE r."correctInTime" AND r."elapsedMs" < r."readingFloorMs"
+           ) AS unusually_fast
+         FROM referral_rounds r
+         JOIN candidates c ON c."referredId" = r."userId"
+         GROUP BY r."userId"
+       )
+       INSERT INTO referral_rewards ("referredId", "referrerId")
        SELECT player.id, referrer.id
-       FROM users player
+       FROM candidates c
+       JOIN users player ON player.id = c."referredId"
        JOIN users referrer ON referrer.id = player."referredBy"
-       JOIN LATERAL (
-         SELECT count(DISTINCT "lyricId") FILTER (
-           WHERE "correctInTime" AND "elapsedMs" >= "readingFloorMs"
-         ) AS qualifying,
-         count(*) FILTER (
-           WHERE "correctInTime" AND "elapsedMs" < "readingFloorMs"
-         ) AS unusually_fast
-         FROM referral_rounds WHERE "userId" = player.id
-       ) evidence ON true
-       WHERE player."emailVerifiedAt" IS NOT NULL
-         AND player."isActive" AND referrer."isActive"
-         AND evidence.qualifying >= $1
-         AND evidence.unusually_fast < 3
-         AND NOT EXISTS (
-           SELECT 1 FROM referral_rewards WHERE "referredId" = player.id
-         )
+       JOIN evidence e ON e."userId" = player.id
+       WHERE e.qualifying >= $1
+         AND e.unusually_fast < 3
        ON CONFLICT ("referredId") DO NOTHING`,
-      [QUALIFYING_LYRICS],
+      [QUALIFYING_LYRICS, SAFETY_WINDOW_SECONDS],
+    );
+    // Clear markers for candidates that are now awarded or no longer eligible.
+    await this.dataSource.query(
+      `UPDATE referral_candidates c
+       SET "dirtyAt" = NULL
+       WHERE c."dirtyAt" IS NOT NULL
+         AND (
+           EXISTS (
+             SELECT 1 FROM referral_rewards r WHERE r."referredId" = c."referredId"
+           )
+           OR c."dirtyAt" < now() - ($1 || ' seconds')::interval
+         )`,
+      [SAFETY_WINDOW_SECONDS],
     );
   }
 }
