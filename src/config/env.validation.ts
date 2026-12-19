@@ -16,6 +16,61 @@ const requiredWithoutDatabaseUrl = (schema: Joi.StringSchema) =>
     otherwise: Joi.required(),
   });
 
+export interface HttpTimeouts {
+  requestTimeoutMs: number;
+  headersTimeoutMs: number;
+  keepAliveTimeoutMs: number;
+}
+
+const DEFAULT_HTTP_REQUEST_TIMEOUT_MS = 30000;
+const DEFAULT_HTTP_HEADERS_TIMEOUT_MS = 20000;
+const DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS = 65000;
+
+const parsePositiveInt = (raw: unknown, key: string): number => {
+  const value =
+    raw === undefined || raw === null || raw === ''
+      ? NaN
+      : typeof raw === 'number'
+        ? raw
+        : Number(String(raw).trim());
+  if (!Number.isInteger(value) || value < 1) {
+    throw new Error(`${key} must be a positive integer`);
+  }
+  return value;
+};
+
+/**
+ * Single source of truth for HTTP server timeouts (#731).
+ *
+ * Parses HTTP_REQUEST_TIMEOUT_MS, HTTP_HEADERS_TIMEOUT_MS and
+ * HTTP_KEEP_ALIVE_TIMEOUT_MS, requires all three to be positive integers and
+ * enforces headersTimeoutMs <= requestTimeoutMs. Used both by the Joi schema
+ * (so bad config fails during env validation, before app creation) and by
+ * main.ts when configuring the HTTP server.
+ */
+export const validateHttpTimeouts = (
+  env: Record<string, unknown>,
+): HttpTimeouts => {
+  const requestTimeoutMs = parsePositiveInt(
+    env.HTTP_REQUEST_TIMEOUT_MS ?? DEFAULT_HTTP_REQUEST_TIMEOUT_MS,
+    'HTTP_REQUEST_TIMEOUT_MS',
+  );
+  const headersTimeoutMs = parsePositiveInt(
+    env.HTTP_HEADERS_TIMEOUT_MS ?? DEFAULT_HTTP_HEADERS_TIMEOUT_MS,
+    'HTTP_HEADERS_TIMEOUT_MS',
+  );
+  const keepAliveTimeoutMs = parsePositiveInt(
+    env.HTTP_KEEP_ALIVE_TIMEOUT_MS ?? DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS,
+    'HTTP_KEEP_ALIVE_TIMEOUT_MS',
+  );
+  if (headersTimeoutMs > requestTimeoutMs) {
+    throw new Error(
+      'HTTP_HEADERS_TIMEOUT_MS must not exceed HTTP_REQUEST_TIMEOUT_MS',
+    );
+  }
+  return { requestTimeoutMs, headersTimeoutMs, keepAliveTimeoutMs };
+};
+
 export const envValidationSchema = Joi.object({
   NODE_ENV: Joi.string()
     .valid('development', 'test', 'production')
@@ -66,19 +121,25 @@ export const envValidationSchema = Joi.object({
   HTTP_BODY_LIMIT: Joi.string()
     .pattern(/^\d+(\.\d+)?(b|kb|mb|gb)$/i)
     .default('100kb'),
-  HTTP_REQUEST_TIMEOUT_MS: Joi.number().integer().min(0).default(30000),
+  HTTP_REQUEST_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(1)
+    .default(DEFAULT_HTTP_REQUEST_TIMEOUT_MS),
   HTTP_HEADERS_TIMEOUT_MS: Joi.number()
     .integer()
-    .min(0)
-    .default(20000)
+    .min(1)
+    .default(DEFAULT_HTTP_HEADERS_TIMEOUT_MS)
     .when('HTTP_REQUEST_TIMEOUT_MS', {
       is: Joi.number().integer().min(1),
       then: Joi.number()
         .integer()
-        .min(0)
+        .min(1)
         .max(Joi.ref('HTTP_REQUEST_TIMEOUT_MS')),
     }),
-  HTTP_KEEP_ALIVE_TIMEOUT_MS: Joi.number().integer().min(1000).default(65000),
+  HTTP_KEEP_ALIVE_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(DEFAULT_HTTP_KEEP_ALIVE_TIMEOUT_MS),
 
   // WebSocket. Maximum number of concurrent sockets a single user may hold.
   WS_MAX_SOCKETS_PER_USER: Joi.number().integer().min(1).default(5),
@@ -338,9 +399,15 @@ export const envValidationSchema = Joi.object({
           'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
       });
     }
+    try {
+      validateHttpTimeouts(value);
+    } catch (error) {
+      return helpers.error('any.custom', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
     return value;
   })
   .messages({
-    'any.custom':
-      'ROUND_ANSWER_WINDOW_SECONDS must not exceed ROUND_TIMEOUT_SECONDS',
+    'any.custom': '{{#message}}',
   });

@@ -2,7 +2,9 @@ import { runtimeEnv } from '../../src/config/runtime-env';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import { DataSource } from 'typeorm';
+import * as request from 'supertest';
 import { configureApp } from '../../src/app.setup';
+import { configureApiRouting } from '../../src/app.openapi';
 
 /** Defaults match the CI Postgres service; override with DB_* locally. */
 const DEFAULT_ENV: Record<string, string> = {
@@ -35,10 +37,24 @@ export async function createDbApp(): Promise<DbApp> {
   }).compile();
   const app = moduleRef.createNestApplication();
   configureApp(app);
+  configureApiRouting(app);
   await app.init();
   const dataSource = app.get(DataSource);
   await dataSource.runMigrations();
   return { app, dataSource };
+}
+
+/**
+ * Probes the production route versioning: login must be reachable under the
+ * `/api/v1` prefix while health probes stay outside the version prefix.
+ */
+export async function assertRouteVersioning(app: INestApplication): Promise<void> {
+  const server = app.getHttpServer();
+  const login = await request(server).post('/api/v1/auth/login').send({});
+  expect(login.status).not.toBe(404);
+
+  const health = await request(server).get('/health');
+  expect(health.status).not.toBe(404);
 }
 
 export async function truncateAll(dataSource: DataSource): Promise<void> {
