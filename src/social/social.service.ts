@@ -28,6 +28,25 @@ import { lockPlayerPair, orderedPlayers } from './player-pair';
  */
 export const QUICK_MATCH_TTL_SECONDS = 300;
 
+/**
+ * R4-065: how long a finished pairing stays answerable for a retried enqueue
+ * with the same operation id.
+ */
+export const PAIRING_RETENTION_SECONDS = 120;
+
+const OPERATION_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+/** Validate a client operation id (Idempotency-Key); undefined when absent. */
+export function parseOperationId(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !OPERATION_ID_RE.test(value)) {
+    throw new BadRequestException(
+      'operationId must be 1-64 characters of letters, digits, . _ : -',
+    );
+  }
+  return value;
+}
+
 export type FriendStatus = 'pending' | 'accepted';
 export type FriendDirection = 'incoming' | 'outgoing';
 
@@ -202,21 +221,39 @@ export class SocialService {
 
   async enqueue(
     userId: string,
+    operationId?: string,
   ): Promise<{ sessionId: string | null; expiresAt: string | null }> {
+    operationId = parseOperationId(operationId);
     let expiresAt: string | null = null;
+    let replayed: string | null = null;
     const paired = await this.db.transaction(async (manager) => {
       // Serialize queue changes so two requests cannot consume the same entry.
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtextextended('quick-match', 0))",
       );
       await this.deleteExpiredEntries(manager);
+      // R4-065: a retry of an operation that already paired gets the same
+      // session back instead of re-entering the queue.
+      if (operationId) {
+        const [previous] = await manager.query<Array<{ sessionId: string }>>(
+          `SELECT "sessionId" FROM quick_match_pairings
+           WHERE "userId" = $1 AND "operationId" = $2
+             AND "pairedAt" >= now() - make_interval(secs => $3)`,
+          [userId, operationId, PAIRING_RETENTION_SECONDS],
+        );
+        if (previous) {
+          replayed = previous.sessionId;
+          return null;
+        }
+      }
       // A repeat join keeps the original joinedAt, so the deadline reported
       // while waiting never moves (R4-067).
       const [entry] = await manager.query<Array<{ expiresAt: Date }>>(
-        `INSERT INTO quick_match_queue ("userId") VALUES ($1)
-         ON CONFLICT ("userId") DO UPDATE SET "userId" = EXCLUDED."userId"
+        `INSERT INTO quick_match_queue ("userId", "operationId") VALUES ($1, $3)
+         ON CONFLICT ("userId") DO UPDATE SET "operationId" =
+           COALESCE(EXCLUDED."operationId", quick_match_queue."operationId")
          RETURNING "joinedAt" + make_interval(secs => $2) AS "expiresAt"`,
-        [userId, QUICK_MATCH_TTL_SECONDS],
+        [userId, QUICK_MATCH_TTL_SECONDS, operationId ?? null],
       );
       expiresAt = new Date(entry.expiresAt).toISOString();
       const candidates = await manager.query<Array<{ userId: string }>>(
@@ -244,6 +281,16 @@ export class SocialService {
           status: GameSessionStatus.WAITING_FOR_PLAYER,
         }),
       );
+      // R4-065: remember the pairing per player and operation, so either
+      // side retrying the call that paired them gets this session back.
+      await manager.query(
+        `INSERT INTO quick_match_pairings ("userId", "operationId", "sessionId")
+         SELECT q."userId", q."operationId", $3 FROM quick_match_queue q
+         WHERE q."userId" IN ($1, $2)
+         ON CONFLICT ("userId") DO UPDATE SET "operationId" = EXCLUDED."operationId",
+           "sessionId" = EXCLUDED."sessionId", "pairedAt" = now()`,
+        [userId, candidate, session.id],
+      );
       await manager.query(
         'DELETE FROM quick_match_queue WHERE "userId" IN ($1, $2)',
         [userId, candidate],
@@ -251,6 +298,7 @@ export class SocialService {
       return { sessionId: session.id, players: [candidate, userId] };
     });
     if (paired) this.events.emit(RealtimeEvent.MATCH_FOUND, paired);
+    if (replayed) return { sessionId: replayed, expiresAt: null };
     return {
       sessionId: paired?.sessionId ?? null,
       expiresAt: paired ? null : expiresAt,
@@ -287,11 +335,16 @@ export class SocialService {
     });
   }
 
-  private deleteExpiredEntries(manager: EntityManager): Promise<unknown> {
-    return manager.query(
+  private async deleteExpiredEntries(manager: EntityManager): Promise<void> {
+    await manager.query(
       `DELETE FROM quick_match_queue
        WHERE "joinedAt" < now() - make_interval(secs => $1)`,
       [QUICK_MATCH_TTL_SECONDS],
+    );
+    await manager.query(
+      `DELETE FROM quick_match_pairings
+       WHERE "pairedAt" < now() - make_interval(secs => $1)`,
+      [PAIRING_RETENTION_SECONDS],
     );
   }
 

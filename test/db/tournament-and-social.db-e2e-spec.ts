@@ -7,6 +7,8 @@ import {
 } from '../../src/game-sessions/entities/game-session.entity';
 import { Lyrics } from '../../src/lyrics/entities/lyrics.entity';
 import { CreateTournamentsAndSocialQueue1794300000005 } from '../../src/migrations/1794300000005-CreateTournamentsAndSocialQueue';
+import { AddTournamentMatchFinishReason1795100000001 } from '../../src/migrations/1795100000001-AddTournamentMatchFinishReason';
+import { QuickMatchOperationsAndBracketRevisions1795100000003 } from '../../src/migrations/1795100000003-QuickMatchOperationsAndBracketRevisions';
 import { UserBlock } from '../../src/moderation/user-block.entity';
 import { RealtimeEvent } from '../../src/realtime/realtime.events';
 import { SocialService } from '../../src/social/social.service';
@@ -40,6 +42,8 @@ describe('Tournament and social flows', () => {
     `);
     await db.synchronize();
     await new CreateTournamentsAndSocialQueue1794300000005().up(runner);
+    await new AddTournamentMatchFinishReason1795100000001().up(runner);
+    await new QuickMatchOperationsAndBracketRevisions1795100000003().up(runner);
     events = new EventEmitter2();
     tournaments = new TournamentsService(db, events);
     social = new SocialService(db, events);
@@ -255,5 +259,28 @@ describe('Tournament and social flows', () => {
     expect(seen).toHaveLength(others.length);
     expect(new Set(seen).size).toBe(others.length);
     expect([...seen].sort()).toEqual([...others].sort());
+  });
+
+  it('returns the original session to a retried enqueue and keeps a third player queued (R4-065)', async () => {
+    const [, , , a, b, c] = players;
+    await db.query('DELETE FROM quick_match_queue');
+    await expect(social.enqueue(a, 'op-a')).resolves.toMatchObject({ sessionId: null });
+    const paired = await social.enqueue(b, 'op-b');
+    expect(paired.sessionId).toBeTruthy();
+
+    // b's response was lost; the retry with the same key gets the same session.
+    await expect(social.enqueue(b, 'op-b')).resolves.toEqual({
+      sessionId: paired.sessionId,
+      expiresAt: null,
+    });
+    // a retrying its own join also gets the session instead of re-queueing.
+    await expect(social.enqueue(a, 'op-a')).resolves.toMatchObject({
+      sessionId: paired.sessionId,
+    });
+
+    // c waits: neither a nor b went back into circulation.
+    await expect(social.enqueue(c, 'op-c')).resolves.toMatchObject({ sessionId: null });
+    const queued = await db.query('SELECT "userId" FROM quick_match_queue');
+    expect(queued.map((r: { userId: string }) => r.userId)).toEqual([c]);
   });
 });
