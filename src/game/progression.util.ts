@@ -1,3 +1,5 @@
+import { getLevelFromXp } from "../xp-level/xp-level.service";
+
 export function normalizeDecade(input: string | number): string {
   const raw = String(input).trim();
   const year = raw.endsWith("s") ? Number(raw.slice(0, 4)) : Number(raw);
@@ -12,5 +14,5 @@ export function calculateXpAward(correct: boolean, difficulty = 1, streak = 0): 
 }
 
 export function levelForXp(xp: number): number {
-  return Math.floor(Math.max(xp, 0) / 1000) + 1;
+  return getLevelFromXp(xp);
 }

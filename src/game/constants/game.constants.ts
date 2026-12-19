@@ -1,31 +1,15 @@
-/**
- * XP awarded for each correct guess, before difficulty and speed bonuses.
- */
-export const XP_PER_CORRECT_GUESS = 10;
-
-export interface LevelThreshold {
-  level: number;
-  xp: number;
-  title: string;
-}
+import {
+  LEVEL_THRESHOLDS,
+  MAX_LEVEL,
+  XP_PER_CORRECT_GUESS,
+  type LevelThreshold,
+} from '../../xp-level/xp-level.constants';
 
 /**
- * Cumulative XP required to reach each level, plus the display title.
+ * Re-exported from the single authoritative progression table so game results
+ * and profile screens always agree at every threshold.
  */
-export const LEVEL_THRESHOLDS: readonly LevelThreshold[] = [
-  { level: 1, xp: 0, title: 'Novice' },
-  { level: 2, xp: 100, title: 'Listener' },
-  { level: 3, xp: 300, title: 'Fan' },
-  { level: 4, xp: 600, title: 'Devotee' },
-  { level: 5, xp: 1000, title: 'Expert' },
-  { level: 6, xp: 1500, title: 'Virtuoso' },
-  { level: 7, xp: 2100, title: 'Maestro' },
-  { level: 8, xp: 2800, title: 'Legend' },
-  { level: 9, xp: 3600, title: 'Icon' },
-  { level: 10, xp: 4500, title: 'Immortal' },
-] as const;
-
-export const MAX_LEVEL = LEVEL_THRESHOLDS[LEVEL_THRESHOLDS.length - 1].level;
+export { LEVEL_THRESHOLDS, MAX_LEVEL, XP_PER_CORRECT_GUESS, type LevelThreshold };
 
 export const GAME_CONSTANTS = {
   POINTS: {

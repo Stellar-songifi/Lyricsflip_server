@@ -1,4 +1,5 @@
 import { recordReferralRound } from '../referrals/referral-rewards.service';
+import { XpLevelService } from '../xp-level/xp-level.service';
 import {
   DomainException,
   ErrorCode,
@@ -170,6 +171,7 @@ export class GameLogicService {
     private readonly configService: ConfigService,
     private readonly events: EventEmitter2,
     private readonly jobLockService: JobLockService,
+    private readonly xpLevelService: XpLevelService,
   ) {}
 
   /** Seconds a player has to answer, configurable per deployment. */
@@ -499,6 +501,19 @@ export class GameLogicService {
         grossPoints: 0,
         finalPoints: 0,
       });
+
+      // Expired rounds follow the documented zero-reward policy: even a
+      // correct answer arriving after the window awards no XP.
+      await this.awardRoundXp({
+        userId,
+        roundId: round.id,
+        isCorrect: false,
+        timedOut: true,
+        points: 0,
+        hintsUsed: round.hintsUsed,
+        difficulty: lyric?.difficulty ?? 1,
+      });
+
       throw new DomainException(
         ErrorCode.ROUND_EXPIRED,
         HttpStatus.GONE,
@@ -670,7 +685,58 @@ export class GameLogicService {
       finalPoints: score.finalPoints,
     });
 
+    // Route XP through the single authoritative reward path so equivalent
+    // correct / partial / timed-out outcomes award identical XP regardless of
+    // which entry point (handleCorrectGuess vs awardGuessXp) is used.
+    await this.awardRoundXp({
+      userId,
+      roundId: round.id,
+      isCorrect: result.isCorrect && !score.timedOut,
+      timedOut: score.timedOut,
+      points: score.points,
+      hintsUsed,
+      difficulty,
+    });
+
     return scored;
+  }
+
+  /**
+   * Adapts a scored round outcome onto the unified XP reward function.
+   *
+   * Legacy behaviour: callers that previously invoked `awardGuessXp` directly
+   * with a raw point total now receive the same XP as `handleCorrectGuess`
+   * for an equivalent play. Timed-out rounds (including expired correct
+   * answers) always award zero XP.
+   */
+  private async awardRoundXp(input: {
+    userId: string;
+    roundId: string;
+    isCorrect: boolean;
+    timedOut: boolean;
+    points: number;
+    hintsUsed: number;
+    difficulty: number;
+  }): Promise<void> {
+    const award = input.timedOut
+      ? 0
+      : input.isCorrect
+        ? input.points
+        : Math.max(0, Math.floor(input.points));
+
+    if (award <= 0) {
+      return;
+    }
+
+    await this.xpLevelService.awardGuessXp({
+      userId: input.userId,
+      roundId: input.roundId,
+      points: award,
+      isCorrect: input.isCorrect,
+      timedOut: input.timedOut,
+      hintsUsed: input.hintsUsed,
+      difficulty: input.difficulty,
+    });
   }
 
   /**
