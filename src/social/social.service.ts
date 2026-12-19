@@ -1,10 +1,12 @@
 import {
+  BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { DataSource } from 'typeorm';
+import { Cron, CronExpression } from '@nestjs/schedule';
+import { DataSource, EntityManager } from 'typeorm';
 import {
   GameCategory,
   GameMode,
@@ -18,6 +20,88 @@ import {
 import { RealtimeEvent } from '../realtime/realtime.events';
 import { lockPlayerPair, orderedPlayers } from './player-pair';
 
+/**
+ * How long a quick-match entry waits for an opponent (R4-067). Entries older
+ * than this are purged by purgeExpiredQueue every 30 seconds, so a lone entry
+ * is gone at most QUICK_MATCH_TTL_SECONDS + 30s after it joined, whether or
+ * not anyone else joins.
+ */
+export const QUICK_MATCH_TTL_SECONDS = 300;
+
+/**
+ * R4-065: how long a finished pairing stays answerable for a retried enqueue
+ * with the same operation id.
+ */
+export const PAIRING_RETENTION_SECONDS = 120;
+
+const OPERATION_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+
+/** Validate a client operation id (Idempotency-Key); undefined when absent. */
+export function parseOperationId(value: unknown): string | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value !== 'string' || !OPERATION_ID_RE.test(value)) {
+    throw new BadRequestException(
+      'operationId must be 1-64 characters of letters, digits, . _ : -',
+    );
+  }
+  return value;
+}
+
+export type FriendStatus = 'pending' | 'accepted';
+export type FriendDirection = 'incoming' | 'outgoing';
+
+export interface FriendListQuery {
+  status?: FriendStatus;
+  direction?: FriendDirection;
+  cursor?: string;
+  limit?: number;
+}
+
+export interface FriendRow {
+  id: string;
+  username: string;
+  status: string;
+  incoming: boolean;
+  createdAt: string;
+}
+
+export const DEFAULT_FRIENDS_PAGE = 50;
+export const MAX_FRIENDS_PAGE = 100;
+
+const FRIEND_STATUSES: FriendStatus[] = ['pending', 'accepted'];
+const FRIEND_DIRECTIONS: FriendDirection[] = ['incoming', 'outgoing'];
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Opaque keyset cursor: the last row's createdAt (as Postgres text, so the
+ * microseconds survive the round trip) and the friend's id as the tie key.
+ */
+export function encodeFriendCursor(createdAt: string, id: string): string {
+  return Buffer.from(JSON.stringify([createdAt, id])).toString('base64url');
+}
+
+export function decodeFriendCursor(cursor: string): [string, string] {
+  try {
+    const value: unknown = JSON.parse(
+      Buffer.from(cursor, 'base64url').toString('utf8'),
+    );
+    if (
+      Array.isArray(value) &&
+      value.length === 2 &&
+      typeof value[0] === 'string' &&
+      !Number.isNaN(Date.parse(value[0])) &&
+      typeof value[1] === 'string' &&
+      UUID_RE.test(value[1])
+    ) {
+      return [value[0], value[1]];
+    }
+  } catch {
+    // fall through
+  }
+  throw new BadRequestException('Invalid cursor');
+}
+
 @Injectable()
 export class SocialService {
   constructor(
@@ -25,17 +109,66 @@ export class SocialService {
     private readonly events: EventEmitter2,
   ) {}
 
-  listFriends(userId: string) {
-    return this.db.query<
-      Array<{ id: string; username: string; status: string; incoming: boolean }>
-    >(
-      `SELECT u.id, u.username, f.status, f."requesterId" <> $1 AS incoming
+  /**
+   * One page of the player's relationships (R4-068), filtered by status and
+   * by who sent the request, ordered by (createdAt, friend id) so rows
+   * created in the same instant still page without duplicates or gaps.
+   */
+  async listFriends(
+    userId: string,
+    query: FriendListQuery = {},
+  ): Promise<{ items: FriendRow[]; nextCursor: string | null }> {
+    if (query.status && !FRIEND_STATUSES.includes(query.status)) {
+      throw new BadRequestException(
+        `status must be one of: ${FRIEND_STATUSES.join(', ')}`,
+      );
+    }
+    if (query.direction && !FRIEND_DIRECTIONS.includes(query.direction)) {
+      throw new BadRequestException(
+        `direction must be one of: ${FRIEND_DIRECTIONS.join(', ')}`,
+      );
+    }
+    const requested = Number(query.limit ?? DEFAULT_FRIENDS_PAGE);
+    const limit = Number.isFinite(requested)
+      ? Math.min(Math.max(Math.trunc(requested), 1), MAX_FRIENDS_PAGE)
+      : DEFAULT_FRIENDS_PAGE;
+
+    const params: unknown[] = [userId];
+    const where = ['$1 IN (f."firstId", f."secondId")', 'u."isActive"'];
+    if (query.status) {
+      params.push(query.status);
+      where.push(`f.status = $${params.length}`);
+    }
+    if (query.direction === 'incoming') where.push('f."requesterId" <> $1');
+    if (query.direction === 'outgoing') where.push('f."requesterId" = $1');
+    if (query.cursor) {
+      const [createdAt, id] = decodeFriendCursor(query.cursor);
+      params.push(createdAt, id);
+      where.push(
+        `(f."createdAt", u.id) > ($${params.length - 1}::timestamptz, $${params.length}::uuid)`,
+      );
+    }
+    params.push(limit + 1);
+
+    const rows = await this.db.query<FriendRow[]>(
+      `SELECT u.id, u.username, f.status, f."requesterId" <> $1 AS incoming,
+              f."createdAt"::text AS "createdAt"
        FROM friendships f JOIN users u ON u.id =
          CASE WHEN f."firstId" = $1 THEN f."secondId" ELSE f."firstId" END
-       WHERE $1 IN (f."firstId", f."secondId") AND u."isActive"
-       ORDER BY f."createdAt", u.id`,
-      [userId],
+       WHERE ${where.join(' AND ')}
+       ORDER BY f."createdAt", u.id
+       LIMIT $${params.length}`,
+      params,
     );
+    const items = rows.slice(0, limit);
+    const last = items[items.length - 1];
+    return {
+      items,
+      nextCursor:
+        rows.length > limit && last
+          ? encodeFriendCursor(last.createdAt, last.id)
+          : null,
+    };
   }
 
   async removeFriend(userId: string, otherId: string): Promise<void> {
@@ -86,19 +219,43 @@ export class SocialService {
     });
   }
 
-  async enqueue(userId: string) {
+  async enqueue(
+    userId: string,
+    operationId?: string,
+  ): Promise<{ sessionId: string | null; expiresAt: string | null }> {
+    operationId = parseOperationId(operationId);
+    let expiresAt: string | null = null;
+    let replayed: string | null = null;
     const paired = await this.db.transaction(async (manager) => {
       // Serialize queue changes so two requests cannot consume the same entry.
       await manager.query(
         "SELECT pg_advisory_xact_lock(hashtextextended('quick-match', 0))",
       );
-      await manager.query(
-        `DELETE FROM quick_match_queue WHERE "joinedAt" < now() - interval '5 minutes'`,
+      await this.deleteExpiredEntries(manager);
+      // R4-065: a retry of an operation that already paired gets the same
+      // session back instead of re-entering the queue.
+      if (operationId) {
+        const [previous] = await manager.query<Array<{ sessionId: string }>>(
+          `SELECT "sessionId" FROM quick_match_pairings
+           WHERE "userId" = $1 AND "operationId" = $2
+             AND "pairedAt" >= now() - make_interval(secs => $3)`,
+          [userId, operationId, PAIRING_RETENTION_SECONDS],
+        );
+        if (previous) {
+          replayed = previous.sessionId;
+          return null;
+        }
+      }
+      // A repeat join keeps the original joinedAt, so the deadline reported
+      // while waiting never moves (R4-067).
+      const [entry] = await manager.query<Array<{ expiresAt: Date }>>(
+        `INSERT INTO quick_match_queue ("userId", "operationId") VALUES ($1, $3)
+         ON CONFLICT ("userId") DO UPDATE SET "operationId" =
+           COALESCE(EXCLUDED."operationId", quick_match_queue."operationId")
+         RETURNING "joinedAt" + make_interval(secs => $2) AS "expiresAt"`,
+        [userId, QUICK_MATCH_TTL_SECONDS, operationId ?? null],
       );
-      await manager.query(
-        'INSERT INTO quick_match_queue ("userId") VALUES ($1) ON CONFLICT DO NOTHING',
-        [userId],
-      );
+      expiresAt = new Date(entry.expiresAt).toISOString();
       const candidates = await manager.query<Array<{ userId: string }>>(
         `SELECT q."userId" FROM quick_match_queue q
          JOIN users u ON u.id = q."userId" AND u."isActive"
@@ -124,6 +281,16 @@ export class SocialService {
           status: GameSessionStatus.WAITING_FOR_PLAYER,
         }),
       );
+      // R4-065: remember the pairing per player and operation, so either
+      // side retrying the call that paired them gets this session back.
+      await manager.query(
+        `INSERT INTO quick_match_pairings ("userId", "operationId", "sessionId")
+         SELECT q."userId", q."operationId", $3 FROM quick_match_queue q
+         WHERE q."userId" IN ($1, $2)
+         ON CONFLICT ("userId") DO UPDATE SET "operationId" = EXCLUDED."operationId",
+           "sessionId" = EXCLUDED."sessionId", "pairedAt" = now()`,
+        [userId, candidate, session.id],
+      );
       await manager.query(
         'DELETE FROM quick_match_queue WHERE "userId" IN ($1, $2)',
         [userId, candidate],
@@ -131,7 +298,54 @@ export class SocialService {
       return { sessionId: session.id, players: [candidate, userId] };
     });
     if (paired) this.events.emit(RealtimeEvent.MATCH_FOUND, paired);
-    return { sessionId: paired?.sessionId ?? null };
+    if (replayed) return { sessionId: replayed, expiresAt: null };
+    return {
+      sessionId: paired?.sessionId ?? null,
+      expiresAt: paired ? null : expiresAt,
+    };
+  }
+
+  /** Whether the player is waiting, and until when (R4-067). */
+  async queueStatus(
+    userId: string,
+  ): Promise<{ queued: boolean; expiresAt: string | null }> {
+    const [entry] = await this.db.query<Array<{ expiresAt: Date }>>(
+      `SELECT "joinedAt" + make_interval(secs => $2) AS "expiresAt"
+       FROM quick_match_queue
+       WHERE "userId" = $1 AND "joinedAt" >= now() - make_interval(secs => $2)`,
+      [userId, QUICK_MATCH_TTL_SECONDS],
+    );
+    return entry
+      ? { queued: true, expiresAt: new Date(entry.expiresAt).toISOString() }
+      : { queued: false, expiresAt: null };
+  }
+
+  /**
+   * Purge expired entries on a timer instead of only when someone joins, so
+   * an idle queue doesn't keep stale rows (R4-067). Uses the
+   * ("joinedAt", "userId") index and the same lock as enqueue.
+   */
+  @Cron(CronExpression.EVERY_30_SECONDS)
+  async purgeExpiredQueue(): Promise<void> {
+    await this.db.transaction(async (manager) => {
+      await manager.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('quick-match', 0))",
+      );
+      await this.deleteExpiredEntries(manager);
+    });
+  }
+
+  private async deleteExpiredEntries(manager: EntityManager): Promise<void> {
+    await manager.query(
+      `DELETE FROM quick_match_queue
+       WHERE "joinedAt" < now() - make_interval(secs => $1)`,
+      [QUICK_MATCH_TTL_SECONDS],
+    );
+    await manager.query(
+      `DELETE FROM quick_match_pairings
+       WHERE "pairedAt" < now() - make_interval(secs => $1)`,
+      [PAIRING_RETENTION_SECONDS],
+    );
   }
 
   async dequeue(userId: string): Promise<void> {

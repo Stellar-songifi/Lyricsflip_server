@@ -7,6 +7,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
@@ -19,10 +20,145 @@ import {
   GameSessionStatus,
 } from '../game-sessions/entities/game-session.entity';
 import { matchGuess } from '../game/guess-matcher';
+import { createHash } from 'node:crypto';
 import { Lyrics } from '../lyrics/entities/lyrics.entity';
+import { Genre } from '../lyrics/entities/genre.enum';
 import { lockPlayerPair } from '../social/player-pair';
 
 const MATCH_WINDOW_MS = 60_000;
+
+/**
+ * R4-069: how long a ready match waits for an active lyric before it is
+ * voided. While waiting the bracket shows `waitingForContentSince`; once the
+ * wait runs out the match finishes with no winner and finishReason
+ * `no_content` (the documented terminal state), so the scheduler stops
+ * revisiting it and the bracket can still complete.
+ */
+export const CONTENT_WAIT_MS = 10 * 60_000;
+
+/**
+ * R4-070: kept for compatibility. Since R4-074 the pending marker is
+ * persisted and retried every tick until delivery succeeds.
+ */
+export const MAX_NOTIFY_ATTEMPTS = 5;
+
+/**
+ * R4-075: why a match finished. Null players alone can't tell a bye from a
+ * void match, so the reason is stored and shown in the bracket.
+ */
+export type FinishReason =
+  /** One slot was empty (power-of-two padding); the other player advanced automatically. */
+  | 'bye'
+  /** Both slots were empty; nobody advances. */
+  | 'empty'
+  /** Played out; the winner had more points, or the same points sooner. */
+  | 'played'
+  /** The deadline passed with no submission from either player; no winner. */
+  | 'no_submissions'
+  /** The players block each other; the pairing is void. */
+  | 'blocked'
+  /** One or both players' accounts are no longer active. */
+  | 'withdrawn'
+  /** No lyric became available within CONTENT_WAIT_MS; no winner. */
+  | 'no_content';
+
+/**
+ * R4-072: how a played match was decided, shown in the bracket.
+ * - `points`: more points.
+ * - `earlier_answer`: equal points, the earlier submission wins.
+ * - `exact_tie`: equal points in the same millisecond (or neither scored a
+ *   time). Published rule: the player whose SHA-256 of
+ *   `${matchId}:${userId}` is lower wins. That is fixed per match and
+ *   player, so retries always agree, and it doesn't favour either bracket
+ *   slot or seed.
+ */
+export type DecidedBy = 'points' | 'earlier_answer' | 'exact_tie';
+
+export function exactTieWinner(
+  matchId: string,
+  firstId: string,
+  secondId: string,
+): string {
+  const draw = (userId: string) =>
+    createHash('sha256').update(`${matchId}:${userId}`).digest('hex');
+  return draw(firstId) <= draw(secondId) ? firstId : secondId;
+}
+
+/**
+ * R4-075: decide the outcome of a match whose deadline passed or whose
+ * players both submitted. Pure so the rules can be tested without a DB.
+ */
+export function decidePlayedMatch(match: {
+  id?: string;
+  firstId: string | null;
+  secondId: string | null;
+  firstPoints: number | null;
+  secondPoints: number | null;
+  firstAt: Date | null;
+  secondAt: Date | null;
+}): { winnerId: string | null; reason: FinishReason; decidedBy?: DecidedBy } {
+  if (!match.firstAt && !match.secondAt) {
+    return { winnerId: null, reason: 'no_submissions' };
+  }
+  const first = match.firstPoints ?? 0;
+  const second = match.secondPoints ?? 0;
+  if (first !== second) {
+    return {
+      winnerId: first > second ? match.firstId : match.secondId,
+      reason: 'played',
+      decidedBy: 'points',
+    };
+  }
+  const firstTime = match.firstAt ? new Date(match.firstAt).getTime() : Infinity;
+  const secondTime = match.secondAt ? new Date(match.secondAt).getTime() : Infinity;
+  if (firstTime !== secondTime) {
+    return {
+      winnerId: firstTime < secondTime ? match.firstId : match.secondId,
+      reason: 'played',
+      decidedBy: 'earlier_answer',
+    };
+  }
+  const winnerId =
+    match.firstId && match.secondId
+      ? exactTieWinner(match.id ?? '', match.firstId, match.secondId)
+      : (match.firstId ?? match.secondId);
+  return { winnerId, reason: 'played', decidedBy: 'exact_tie' };
+}
+
+/**
+ * R4-073: the session category for a tournament lyric. The lyric's genre
+ * maps directly where the catalogue has one; for "Other" the free-text
+ * lyric category is used when it names a game category ("Rock",
+ * "90s R&B"); anything else falls back to Pop, the default catalogue.
+ */
+const GENRE_TO_CATEGORY: Record<string, GameCategory> = {
+  [Genre.Afrobeats]: GameCategory.AFROBEATS,
+  [Genre.HipHop]: GameCategory.HIP_HOP,
+  [Genre.Pop]: GameCategory.POP,
+};
+export const FALLBACK_SESSION_CATEGORY = GameCategory.POP;
+
+export function sessionCategoryForLyric(lyric: {
+  genre?: string | null;
+  category?: string | null;
+}): GameCategory {
+  const mapped = lyric.genre ? GENRE_TO_CATEGORY[lyric.genre] : undefined;
+  if (mapped) return mapped;
+  const needle = lyric.category?.trim().toLowerCase();
+  const byCategory = Object.values(GameCategory).find(
+    (c) => c.toLowerCase() === needle,
+  );
+  return byCategory ?? FALLBACK_SESSION_CATEGORY;
+}
+
+/** R4-075: outcome when at least one slot is empty. */
+export function decideUnpairedMatch(match: {
+  firstId: string | null;
+  secondId: string | null;
+}): { winnerId: string | null; reason: FinishReason } {
+  const winnerId = match.firstId ?? match.secondId;
+  return { winnerId, reason: winnerId ? 'bye' : 'empty' };
+}
 
 export interface Tournament {
   id: string;
@@ -32,6 +168,8 @@ export interface Tournament {
   startsAt: Date;
   status: 'registration' | 'running' | 'completed' | 'cancelled';
   winnerId: string | null;
+  bracketRevision?: number;
+  notifiedRevision?: number;
 }
 
 interface Match {
@@ -49,10 +187,16 @@ interface Match {
   firstAt: Date | null;
   secondAt: Date | null;
   finishedAt: Date | null;
+  finishReason: FinishReason | null;
+  waitingForContentSince: Date | null;
+  decidedBy: DecidedBy | null;
 }
 
 @Injectable()
 export class TournamentsService {
+  private readonly logger = new Logger(TournamentsService.name);
+
+
   constructor(
     private readonly db: DataSource,
     private readonly events: EventEmitter2,
@@ -95,8 +239,24 @@ export class TournamentsService {
   async bracket(id: string) {
     const tournament = await this.load(this.db.manager, id);
     const matches = await this.matches(this.db.manager, id);
+    // R4-073: report each match's category from its game session row, so the
+    // bracket and session statistics read the same value.
+    const sessionIds = matches.map((m) => m.sessionId).filter(Boolean);
+    const categories = new Map<string, string>(
+      sessionIds.length
+        ? (
+            await this.db.query<Array<{ id: string; category: string }>>(
+              'SELECT id, category FROM game_sessions WHERE id = ANY($1)',
+              [sessionIds],
+            )
+          ).map((row) => [row.id, row.category])
+        : [],
+    );
     return {
       ...tournament,
+      // R4-074: clients compare this to the revision in bracket_updated
+      // events and refetch when they are behind.
+      revision: Number(tournament.bracketRevision ?? 0),
       matches: matches.map((match) => ({
         id: match.id,
         round: match.round,
@@ -107,6 +267,21 @@ export class TournamentsService {
         deadline: match.deadline,
         finishedAt: match.finishedAt,
         winnerId: match.winnerId,
+        // R4-075 / R4-069: explain progression and content waits.
+        finishReason: match.finishReason ?? null,
+        // R4-072: points / earlier_answer / exact_tie for played matches.
+        decidedBy: match.decidedBy ?? null,
+        category: match.sessionId
+          ? (categories.get(match.sessionId) ?? null)
+          : null,
+        status: match.finishedAt
+          ? 'finished'
+          : match.waitingForContentSince
+            ? 'waiting_for_content'
+            : match.deadline
+              ? 'open'
+              : 'pending',
+        waitingForContentSince: match.waitingForContentSince ?? null,
         ...(match.finishedAt && {
           firstPoints: match.firstPoints ?? 0,
           secondPoints: match.secondPoints ?? 0,
@@ -158,30 +333,84 @@ export class TournamentsService {
         );
       }
       await this.advance(manager, tournament);
+      await this.bumpRevision(manager, id);
     });
-    await this.notify(id);
+    await this.notifySafely(id);
   }
 
   @Cron('*/5 * * * * *', { waitForCompletion: true })
   async processDue(): Promise<void> {
+    // R4-070 / R4-074: retry notifications that failed after an earlier
+    // commit. The pending marker is persisted (notifiedRevision behind
+    // bracketRevision), so it survives a restart. This only re-emits the
+    // latest revision; it never re-runs seeding, advancing or guesses.
+    const pending = await this.db.query<Array<{ id: string }>>(
+      `SELECT id FROM tournaments WHERE "notifiedRevision" < "bracketRevision"
+       ORDER BY id LIMIT 100`,
+    );
+    for (const { id } of pending) {
+      await this.notifySafely(id);
+    }
+
     const due = await this.db.query<Array<{ id: string }>>(
       `SELECT id FROM tournaments WHERE (status = 'registration' AND "startsAt" <= now())
        OR status = 'running' ORDER BY "startsAt", id`,
     );
     for (const { id } of due) {
-      const changed = await this.db.transaction(async (manager) => {
-        const tournament = await this.load(manager, id, true);
-        if (tournament.status === 'registration') {
-          if (await this.seed(manager, tournament)) {
-            await this.advance(manager, tournament);
-          }
-          return true;
-        }
-        return (
-          tournament.status === 'running' && this.advance(manager, tournament)
+      // R4-070: one bracket's failure must not stop the others advancing.
+      let changed = false;
+      try {
+        changed = await this.processOne(id);
+      } catch (err) {
+        this.logger.error(
+          `Tournament ${id}: scheduler step failed, continuing with the next one: ${(err as Error).message}`,
+          (err as Error).stack,
         );
-      });
-      if (changed) await this.notify(id);
+        continue;
+      }
+      if (changed) await this.notifySafely(id);
+    }
+  }
+
+  /** Seed or advance one tournament in its own transaction. */
+  private processOne(id: string): Promise<boolean> {
+    return this.db.transaction(async (manager) => {
+      const tournament = await this.load(manager, id, true);
+      let changed = false;
+      if (tournament.status === 'registration') {
+        if (await this.seed(manager, tournament)) {
+          await this.advance(manager, tournament);
+        }
+        changed = true;
+      } else if (tournament.status === 'running') {
+        changed = await this.advance(manager, tournament);
+      }
+      if (changed) await this.bumpRevision(manager, id);
+      return changed;
+    });
+  }
+
+  /** R4-074: new bracket revision, committed with the change it describes. */
+  private async bumpRevision(manager: EntityManager, id: string): Promise<void> {
+    await manager.query(
+      'UPDATE tournaments SET "bracketRevision" = "bracketRevision" + 1 WHERE id = $1',
+      [id],
+    );
+  }
+
+  /**
+   * Emit the bracket update. A failure is logged, not thrown: the bracket
+   * change has committed and stays readable, and the persisted marker
+   * (notifiedRevision < bracketRevision) makes the next tick retry with the
+   * then-latest revision (R4-074).
+   */
+  private async notifySafely(id: string): Promise<void> {
+    try {
+      await this.notify(id);
+    } catch (err) {
+      this.logger.warn(
+        `Tournament ${id}: bracket notification failed, will retry next tick: ${(err as Error).message}`,
+      );
     }
   }
 
@@ -248,7 +477,8 @@ export class TournamentsService {
       }
 
       if (!match.firstId || !match.secondId) {
-        await this.finish(manager, match, match.firstId ?? match.secondId);
+        const outcome = decideUnpairedMatch(match);
+        await this.finish(manager, match, outcome.winnerId, outcome.reason);
       } else {
         await lockPlayerPair(manager, match.firstId, match.secondId);
         const blocked = await arePlayersBlocked(
@@ -266,28 +496,29 @@ export class TournamentsService {
             manager,
             match,
             blocked ? null : (active[0]?.id ?? null),
+            blocked ? 'blocked' : 'withdrawn',
           );
         } else if (!match.deadline) {
-          changed =
-            (await this.openMatch(manager, tournament.id, match)) || changed;
-          continue;
+          const opened = await this.openMatch(manager, tournament.id, match);
+          if (opened === 'opened') {
+            changed = true;
+            continue;
+          }
+          if (opened === 'waiting') continue;
+          // 'timed_out': fall through and record the voided match.
+          await this.finish(manager, match, null, 'no_content');
         } else if (
           (match.firstAt && match.secondAt) ||
           match.deadline <= new Date()
         ) {
-          const first = match.firstPoints ?? 0;
-          const second = match.secondPoints ?? 0;
-          const firstTime = match.firstAt?.getTime() ?? Infinity;
-          const secondTime = match.secondAt?.getTime() ?? Infinity;
-          const firstWins =
-            first > second || (first === second && firstTime <= secondTime);
-          const winner =
-            match.firstAt || match.secondAt
-              ? firstWins
-                ? match.firstId
-                : match.secondId
-              : null;
-          await this.finish(manager, match, winner);
+          const outcome = decidePlayedMatch(match);
+          await this.finish(
+            manager,
+            match,
+            outcome.winnerId,
+            outcome.reason,
+            outcome.decidedBy,
+          );
         } else {
           continue;
         }
@@ -304,11 +535,18 @@ export class TournamentsService {
     return changed;
   }
 
+  /**
+   * Open a ready match with a lyric. Returns 'waiting' while no lyric is
+   * available and the content wait hasn't run out (R4-069), 'timed_out'
+   * once it has, and 'opened' on success. Restoring content during the wait
+   * opens the match exactly once on the next tick.
+   */
   private async openMatch(
     manager: EntityManager,
     tournamentId: string,
     match: Match,
-  ): Promise<boolean> {
+    now = new Date(),
+  ): Promise<'opened' | 'waiting' | 'timed_out'> {
     const lyric = await manager
       .getRepository(Lyrics)
       .createQueryBuilder('lyric')
@@ -324,7 +562,20 @@ export class TournamentsService {
       .addOrderBy('random()')
       .limit(1)
       .getOne();
-    if (!lyric) return false;
+    if (!lyric) {
+      if (!match.waitingForContentSince) {
+        match.waitingForContentSince = now;
+        await manager.query(
+          'UPDATE tournament_matches SET "waitingForContentSince" = $2 WHERE id = $1',
+          [match.id, now],
+        );
+        this.logger.warn(
+          `Tournament ${tournamentId}: no active lyric for match ${match.id}; waiting up to ${CONTENT_WAIT_MS / 60_000} min`,
+        );
+        return 'waiting';
+      }
+      return contentWaitExpired(match.waitingForContentSince, now) ? 'timed_out' : 'waiting';
+    }
 
     const sessions = manager.getRepository(GameSession);
     const session = await sessions.save(
@@ -332,13 +583,14 @@ export class TournamentsService {
         player: { id: match.firstId! },
         playerTwoId: match.secondId!,
         mode: GameMode.MULTIPLAYER,
-        category: GameCategory.POP,
+        category: sessionCategoryForLyric(lyric),
         status: GameSessionStatus.IN_PROGRESS,
       }),
     );
     await manager.query(
       `UPDATE tournament_matches SET "firstId" = $2, "secondId" = $3,
-       "sessionId" = $4, "lyricId" = $5, "deadline" = $6 WHERE id = $1`,
+       "sessionId" = $4, "lyricId" = $5, "deadline" = $6,
+       "waitingForContentSince" = NULL WHERE id = $1`,
       [
         match.id,
         match.firstId,
@@ -348,20 +600,26 @@ export class TournamentsService {
         new Date(Date.now() + MATCH_WINDOW_MS),
       ],
     );
-    return true;
+    match.waitingForContentSince = null;
+    return 'opened';
   }
 
   private async finish(
     manager: EntityManager,
     match: Match,
     winnerId: string | null,
+    reason: FinishReason,
+    decidedBy: DecidedBy | null = null,
   ): Promise<void> {
     match.winnerId = winnerId;
     match.finishedAt = new Date();
+    match.finishReason = reason;
+    match.decidedBy = decidedBy;
     await manager.query(
       `UPDATE tournament_matches SET "firstId" = $2, "secondId" = $3,
-       "winnerId" = $4, "finishedAt" = $5 WHERE id = $1`,
-      [match.id, match.firstId, match.secondId, winnerId, match.finishedAt],
+       "winnerId" = $4, "finishedAt" = $5, "finishReason" = $6,
+       "decidedBy" = $7 WHERE id = $1`,
+      [match.id, match.firstId, match.secondId, winnerId, match.finishedAt, reason, decidedBy],
     );
     if (!match.sessionId) return;
     const sessions = manager.getRepository(GameSession);
@@ -435,9 +693,26 @@ export class TournamentsService {
 
   private async notify(id: string): Promise<void> {
     const entries = await this.entries(this.db.manager, id);
+    const [{ revision }] = await this.db.query<Array<{ revision: number }>>(
+      'SELECT "bracketRevision" AS revision FROM tournaments WHERE id = $1',
+      [id],
+    );
+    // R4-074: the stable revision lets clients drop stale or duplicate
+    // events and refetch the bracket when they're behind.
     this.events.emit(RealtimeEvent.TOURNAMENT_BRACKET_UPDATED, {
       tournamentId: id,
+      revision: Number(revision),
       players: entries.map((entry) => entry.userId),
     });
+    await this.db.query(
+      `UPDATE tournaments SET "notifiedRevision" = GREATEST("notifiedRevision", $2)
+       WHERE id = $1`,
+      [id, revision],
+    );
   }
+}
+
+/** R4-069: whether a content wait that started at `since` has run out. */
+export function contentWaitExpired(since: Date, now: Date = new Date()): boolean {
+  return now.getTime() - new Date(since).getTime() >= CONTENT_WAIT_MS;
 }
