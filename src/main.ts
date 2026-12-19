@@ -42,12 +42,6 @@ function readTimeoutMs(name: string, fallback: number): number {
   return value;
 }
 
-/**
- * JSON and urlencoded body size limit. Override with HTTP_BODY_LIMIT
- * (any value accepted by the body-parser `limit` option, e.g. "100kb").
- */
-const DEFAULT_BODY_LIMIT = '100kb';
-
 async function bootstrap() {
   // Refuse to start in production when unsafe settings are detected. This runs
   // before the Nest app is created so a misconfigured deployment fails fast
@@ -85,12 +79,10 @@ async function bootstrap() {
   // InFlightSettlementTracker drains in-flight settlements before exit).
   app.enableShutdownHooks();
 
-  // Explicit body parser limits. Requests above these sizes are rejected with
-  // 413 before reaching any handler. Multipart uploads are handled separately
-  // (see issue 27).
-  const bodyLimit = process.env.HTTP_BODY_LIMIT || DEFAULT_BODY_LIMIT;
-  app.useBodyParser('json', { limit: bodyLimit });
-  app.useBodyParser('urlencoded', { limit: bodyLimit, extended: true });
+  // Body parser limits are registered once by configureApp() below (shared
+  // with e2e tests) so production and tests use identical settings. Requests
+  // above the configured limit are rejected with 413 before reaching any
+  // handler. Multipart uploads are handled separately (see issue 27).
 
   // Realtime events fan out through Redis when REDIS_URL is set, so every
   // instance can reach every connected player.
@@ -105,7 +97,10 @@ async function bootstrap() {
   // so it sees every request.
   app.use(createHttpMetricsMiddleware(app.get(MetricsService)));
 
-  // Global validation pipe and response serializer (shared with e2e tests)
+  // Global validation pipe, response serializer and body parser limits
+  // (shared with e2e tests). This is the single body-parser registration
+  // point; precedence is HTTP_JSON_BODY_LIMIT / HTTP_URLENCODED_BODY_LIMIT
+  // over the shared fallback HTTP_BODY_LIMIT.
   configureApp(app);
 
   // All API routes are served under /api/v1/... with URI versioning. Health

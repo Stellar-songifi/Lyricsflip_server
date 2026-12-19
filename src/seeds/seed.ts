@@ -55,10 +55,29 @@ const seedData: Array<{
 }> = require('./seed-data.json');
 
 // Load-test volume (issue R2-117). Opt-in: only seeded when
-// LOAD_SEED_LYRICS is set to a positive integer, so the default fixture
-// seed is unaffected.
-const LOAD_SEED_LYRICS = parseInt(runtimeEnv().LOAD_SEED_LYRICS ?? '0', 10);
-const LOAD_SEED_USERS = parseInt(runtimeEnv().LOAD_SEED_USERS ?? '0', 10);
+// LOAD_SEED_LYRICS or LOAD_SEED_USERS is set to a positive integer, so the
+// default fixture seed is unaffected.
+function parseNonNegativeInt(raw: string | undefined, name: string): number {
+  if (raw === undefined || raw.trim() === '') {
+    return 0;
+  }
+  if (!/^\d+$/.test(raw.trim())) {
+    console.error(
+      `ERROR: ${name} must be a nonnegative integer, got "${raw}".`,
+    );
+    process.exit(1);
+  }
+  return parseInt(raw.trim(), 10);
+}
+
+const LOAD_SEED_LYRICS = parseNonNegativeInt(
+  runtimeEnv().LOAD_SEED_LYRICS,
+  'LOAD_SEED_LYRICS',
+);
+const LOAD_SEED_USERS = parseNonNegativeInt(
+  runtimeEnv().LOAD_SEED_USERS,
+  'LOAD_SEED_USERS',
+);
 const GENRES = [Genre.Afrobeats, Genre.HipHop, Genre.Pop, Genre.Other];
 
 // Sample players used for local head-to-head / wager testing.
@@ -328,7 +347,7 @@ export async function bootstrap() {
     }
   }
 
-  if (LOAD_SEED_LYRICS > 0) {
+  if (LOAD_SEED_LYRICS > 0 || LOAD_SEED_USERS > 0) {
     await seedLoadData(dataSource, admin.id);
   }
   console.log('Seeding complete.');
