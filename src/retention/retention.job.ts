@@ -60,31 +60,65 @@ export class RetentionJob {
    * statement (DELETE ... RETURNING feeding INSERT), so a row is never in
    * both tables or in neither. The archive was created LIKE game_history,
    * so the column lists match.
+   *
+   * Lifetime aggregates (points, accuracy, streaks) are computed across both
+   * tables, but any cached per-user statistics must be invalidated for the
+   * users whose rows moved so a stale pre-archival view is never served.
    */
   async archiveGameHistory(): Promise<number> {
     const cutoff = this.cutoff('GAME_HISTORY_RETENTION_DAYS', 730);
     let total = 0;
 
     for (;;) {
-      const moved: Array<{ id: string }> = await this.dataSource.query(
-        `WITH moved AS (
-           DELETE FROM "game_history"
-            WHERE "id" IN (
-              SELECT "id" FROM "game_history"
-               WHERE "createdAt" < $1
-               LIMIT $2
-            )
-           RETURNING *
-         )
-         INSERT INTO "game_history_archive" SELECT * FROM moved
-         RETURNING "id"`,
-        [cutoff, ARCHIVE_BATCH_SIZE],
-      );
+      const moved: Array<{ id: string; userId: string }> =
+        await this.dataSource.query(
+          `WITH moved AS (
+             DELETE FROM "game_history"
+              WHERE "id" IN (
+                SELECT "id" FROM "game_history"
+                 WHERE "createdAt" < $1
+                 LIMIT $2
+              )
+             RETURNING *
+           )
+           INSERT INTO "game_history_archive" SELECT * FROM moved
+           RETURNING "id", "userId"`,
+          [cutoff, ARCHIVE_BATCH_SIZE],
+        );
       total += moved.length;
+      await this.invalidateUserStats(moved);
       if (moved.length < ARCHIVE_BATCH_SIZE) {
         return total;
       }
     }
+  }
+
+  /**
+   * Signals that lifetime aggregates for the given users must be recomputed.
+   * Uses a single statement so the invalidation is cheap and idempotent; the
+   * cache layer treats a missing/expired entry as a miss and recomputes from
+   * game_history UNION game_history_archive.
+   */
+  private async invalidateUserStats(
+    moved: Array<{ id: string; userId?: string }>,
+  ): Promise<void> {
+    const userIds = Array.from(
+      new Set(
+        moved
+          .map((row) => row.userId)
+          .filter((id): id is string => typeof id === 'string' && id.length > 0),
+      ),
+    );
+    if (userIds.length === 0) {
+      return;
+    }
+
+    await this.dataSource.query(
+      `UPDATE "user_statistics"
+          SET "updatedAt" = NOW()
+        WHERE "userId" = ANY($1::uuid[])`,
+      [userIds],
+    );
   }
 
   private cutoff(key: string, fallbackDays: number): Date {

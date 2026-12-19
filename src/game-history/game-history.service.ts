@@ -57,12 +57,20 @@ const userStatsCacheKey = (userId: string) => `game-history:stats:${userId}`;
  * stable.
  */
 const USER_STATS_SQL = `
-  WITH ordered AS (
+  WITH combined AS (
+    SELECT "id", "isCorrect", "pointsAwarded", "xpChange", "createdAt"
+      FROM "game_history"
+     WHERE "playerId" = $1
+    UNION ALL
+    SELECT "id", "isCorrect", "pointsAwarded", "xpChange", "createdAt"
+      FROM "game_history_archive"
+     WHERE "playerId" = $1
+  ),
+  ordered AS (
     SELECT "isCorrect", "pointsAwarded", "xpChange",
            ROW_NUMBER() OVER (ORDER BY "createdAt", "id")
              - ROW_NUMBER() OVER (PARTITION BY "isCorrect" ORDER BY "createdAt", "id") AS run
-      FROM "game_history"
-     WHERE "playerId" = $1
+      FROM combined
   ),
   streaks AS (
     SELECT COUNT(*) AS length FROM ordered WHERE "isCorrect" GROUP BY run
@@ -97,14 +105,52 @@ export class GameHistoryService {
   ) { }
 
   /**
-   * Creates a new game history record
+   * Creates a new game history record.
+   *
+   * When the DTO carries a `roundId`, the insert is idempotent: a repeated
+   * round returns the already-persisted row without re-applying statistics.
+   * The user stats cache is only invalidated after the write has committed.
    */
   async create(createGameHistoryDto: CreateGameHistoryDto): Promise<GameHistory> {
     this.logger.debug(`Creating game history for player ${createGameHistoryDto.playerId}`);
 
+    const roundId = (createGameHistoryDto as { roundId?: string }).roundId;
+
     try {
+      if (roundId) {
+        const existing = await this.gameHistoryRepository.findOne({
+          where: { roundId } as any,
+        });
+        if (existing) {
+          this.logger.debug(
+            `Round ${roundId} already persisted as ${existing.id}; skipping duplicate`,
+          );
+          return existing;
+        }
+      }
+
       const gameHistory = this.gameHistoryRepository.create(createGameHistoryDto);
-      const savedHistory = await this.gameHistoryRepository.save(gameHistory);
+      let savedHistory: GameHistory;
+
+      try {
+        savedHistory = await this.gameHistoryRepository.save(gameHistory);
+      } catch (error) {
+        // Unique violation on roundId: another writer won the race.
+        if (roundId && this.isUniqueViolation(error)) {
+          const existing = await this.gameHistoryRepository.findOne({
+            where: { roundId } as any,
+          });
+          if (existing) {
+            this.logger.debug(
+              `Round ${roundId} concurrently persisted as ${existing.id}; skipping duplicate`,
+            );
+            return existing;
+          }
+        }
+        throw error;
+      }
+
+      // Only reached once the insert has committed.
       await this.cacheManager.del(userStatsCacheKey(savedHistory.playerId));
 
       this.logger.debug(`Game history created with ID: ${savedHistory.id}`);
@@ -113,6 +159,12 @@ export class GameHistoryService {
       this.logger.error('Error creating game history:', error.stack);
       throw error;
     }
+  }
+
+  private isUniqueViolation(error: unknown): boolean {
+    const code = (error as { code?: string; driverError?: { code?: string } })?.code
+      ?? (error as { driverError?: { code?: string } })?.driverError?.code;
+    return code === '23505';
   }
 
   /**
@@ -184,7 +236,8 @@ export class GameHistoryService {
 
   /**
    * Gets user statistics from their game history: one aggregate query
-   * (USER_STATS_SQL), cached per user for USER_STATS_CACHE_TTL_MS.
+   * (USER_STATS_SQL) spanning both live and archived rows, cached per user
+   * for USER_STATS_CACHE_TTL_MS.
    */
   async getUserStats(userId: string): Promise<UserStats> {
     const cacheKey = userStatsCacheKey(userId);

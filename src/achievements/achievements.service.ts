@@ -145,6 +145,57 @@ export interface WagerSettledEvent {
 }
 
 /**
+ * A persisted gameplay fact used to reconcile missed achievement unlocks.
+ * Each fact carries the same signals as a live {@link GameplayEvent} so the
+ * reconciliation path can reuse the exact same evaluation logic.
+ */
+export interface PersistedGameplayFact extends GameplayEvent {
+  /** Stable identifier of the underlying record (round, wager, streak row). */
+  factId: string;
+  /** When the fact was persisted, used to bound the replay window. */
+  occurredAt: Date;
+}
+
+/** Options bounding a reconciliation replay. */
+export interface ReconcileOptions {
+  /** Only replay facts persisted at or after this instant. */
+  since?: Date;
+  /** Only replay facts persisted at or before this instant. */
+  until?: Date;
+  /** Restrict the replay to a specific set of users. */
+  userIds?: string[];
+  /** Maximum number of facts to replay (defaults to {@link DEFAULT_RECONCILE_LIMIT}). */
+  limit?: number;
+}
+
+/** Summary of a reconciliation run. */
+export interface ReconcileResult {
+  /** Number of persisted facts replayed. */
+  factsReplayed: number;
+  /** Number of unlocks recovered (newly inserted rows). */
+  recovered: number;
+  /** Recovered achievement codes, in the order they were inserted. */
+  recoveredCodes: AchievementCode[];
+  /** Users for whom at least one achievement was recovered. */
+  affectedUserIds: string[];
+}
+
+/** Default upper bound on facts replayed in a single reconciliation run. */
+export const DEFAULT_RECONCILE_LIMIT = 500;
+
+/**
+ * Source of persisted gameplay facts for reconciliation. Implementations read
+ * from closed game rounds, streak/daily-streak records and settled wagers.
+ */
+export interface GameplayFactsSource {
+  /**
+   * Return persisted gameplay facts matching the given bounds, ordered by
+   * `occurredAt` ascending. Implementations must honour `limit`.
+   */
+  findFacts(options: ReconcileOptions): Promise<PersistedGameplayFact[]>;
+}
+
+/**
  * TypeORM-backed implementation of {@link AchievementsRepository}. Registered
  * as the `AchievementsRepository` provider in `AchievementsModule` so the
  * service can be injected wherever achievements are needed.
@@ -197,6 +248,7 @@ export class AchievementsService {
   constructor(
     private readonly repository: AchievementsRepository,
     private readonly events: EventEmitter2,
+    private readonly factsSource?: GameplayFactsSource,
   ) {}
 
   /** Seed the achievement definitions into the `achievements` table. */
@@ -263,6 +315,62 @@ export class AchievementsService {
     }
 
     return awarded;
+  }
+
+  /**
+   * Reconcile achievement unlocks from persisted gameplay facts. Intended to
+   * recover badges missed when a worker restarted between result persistence
+   * and event handling.
+   *
+   * The replay is bounded by {@link ReconcileOptions} (time window, user set
+   * and a hard fact limit). Unlocks are inserted through the same idempotent
+   * `insertUnlock` path as live events, and `user.achievement_unlocked` is
+   * emitted only for rows that were actually inserted, so running the
+   * reconciliation twice produces no duplicate notifications.
+   */
+  async reconcile(options: ReconcileOptions = {}): Promise<ReconcileResult> {
+    const result: ReconcileResult = {
+      factsReplayed: 0,
+      recovered: 0,
+      recoveredCodes: [],
+      affectedUserIds: [],
+    };
+
+    if (!this.factsSource) {
+      this.logger.warn(
+        'Achievement reconciliation skipped: no gameplay facts source configured',
+      );
+      return result;
+    }
+
+    const limit = Math.max(
+      1,
+      Math.min(options.limit ?? DEFAULT_RECONCILE_LIMIT, DEFAULT_RECONCILE_LIMIT),
+    );
+    const boundedOptions: ReconcileOptions = { ...options, limit };
+
+    const facts = await this.factsSource.findFacts(boundedOptions);
+    const affected = new Set<string>();
+
+    for (const fact of facts) {
+      result.factsReplayed += 1;
+      const awarded = await this.handleGameplayEvent(fact);
+      if (awarded.length > 0) {
+        result.recovered += awarded.length;
+        result.recoveredCodes.push(...awarded);
+        affected.add(fact.userId);
+      }
+    }
+
+    result.affectedUserIds = [...affected];
+
+    if (result.recovered > 0) {
+      this.logger.log(
+        `Achievement reconciliation recovered ${result.recovered} unlock(s) across ${result.affectedUserIds.length} user(s) from ${result.factsReplayed} fact(s)`,
+      );
+    }
+
+    return result;
   }
 
   private resolveCodes(event: GameplayEvent): AchievementCode[] {
