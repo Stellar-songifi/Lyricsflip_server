@@ -19,7 +19,6 @@ import { GuessType } from '../game/dto/guess.dto';
 import { matchGuess } from '../game/guess-matcher';
 import * as crypto from 'crypto';
 import { JobLockService } from '../common/locking/job-lock.service';
-import { JobLockService } from '../jobs/job-lock.service';
 
 /** Default and hard cap for the number of players allowed in a room. */
 export const DEFAULT_MAX_PLAYERS = 8;
@@ -468,16 +467,38 @@ export class RoomsService {
       throw new ConflictException('Room is not finished yet');
     }
 
-    const ranking: RoomResultEntry[] = room.roomUsers
-      .slice()
-      .sort((a, b) => b.score - a.score)
-      .map((ru, index) => ({
-        rank: index + 1,
+    const sorted = room.roomUsers.slice().sort((a, b) => {
+      if (b.score !== a.score) {
+        return b.score - a.score;
+      }
+      const aGuessedAt = a.guessedAt ? a.guessedAt.getTime() : Number.POSITIVE_INFINITY;
+      const bGuessedAt = b.guessedAt ? b.guessedAt.getTime() : Number.POSITIVE_INFINITY;
+      if (aGuessedAt !== bGuessedAt) {
+        return aGuessedAt - bGuessedAt;
+      }
+      const aJoinedAt = a.joinedAt ? a.joinedAt.getTime() : 0;
+      const bJoinedAt = b.joinedAt ? b.joinedAt.getTime() : 0;
+      if (aJoinedAt !== bJoinedAt) {
+        return aJoinedAt - bJoinedAt;
+      }
+      return a.userId.localeCompare(b.userId);
+    });
+
+    let currentRank = 0;
+    let previousScore: number | null = null;
+    const ranking: RoomResultEntry[] = sorted.map((ru, index) => {
+      if (previousScore === null || ru.score !== previousScore) {
+        currentRank = index + 1;
+        previousScore = ru.score;
+      }
+      return {
+        rank: currentRank,
         userId: ru.userId,
         username: ru.user?.username ?? null,
         score: ru.score,
         hasGuessed: ru.hasGuessed,
-      }));
+      };
+    });
 
     return {
       roomId: room.id,
@@ -594,12 +615,10 @@ export class RoomsService {
     const guessType = guessDto.guessType ?? GuessType.SONG_TITLE;
     const guess = guessDto.guess;
 
-    const matchResult = matchGuess(guess, lyric, guessType);
-    const isCorrect =
-      typeof matchResult === 'boolean' ? matchResult : matchResult.isCorrect;
-    const score = isCorrect
-      ? (matchResult.points ?? this.calculateScore(lyric, guessType))
-      : 0;
+    const { answer, aliases } = this.selectAnswerAndAliases(lyric, guessType);
+    const matchResult = matchGuess(guess, answer, aliases);
+    const isCorrect = matchResult.isCorrect;
+    const score = isCorrect ? matchResult.points : 0;
 
     // Atomically claim the guess and persist the score in one statement.
     // The claim is guarded on hasGuessed = false and on the room still
@@ -634,17 +653,7 @@ export class RoomsService {
       throw new ConflictException('You have already guessed in this room');
     }
 
-    const lyric = room.lyric;
-    const guessType = guessDto.guessType ?? GuessType.SONG_TITLE;
-    const guess = guessDto.guess;
-
-    const { answer, aliases } = this.selectAnswerAndAliases(lyric, guessType);
-    const matchResult = matchGuess(guess, answer, aliases);
-    const isCorrect = matchResult.isCorrect;
-    const score = isCorrect ? matchResult.points : 0;
-
-    // Persist the score now that the guess is claimed.
-    await this.roomUserRepository.update(roomUser.id, { score });
+    await this.finalizeIfComplete(room.id, now);
 
     return {
       roomId: room.id,
@@ -655,6 +664,29 @@ export class RoomsService {
       correctAnswer: `${lyric.artist} - ${lyric.songTitle}`,
       lyric: this.toLyricView(lyric, true),
     };
+  }
+
+  /**
+   * Transition the room to FINISHED once every member has submitted a guess.
+   * The conditional update makes the transition idempotent and yields a single
+   * stable finish time even when the last submissions race.
+   */
+  private async finalizeIfComplete(roomId: string, finishedAt: Date): Promise<void> {
+    const remaining = await this.roomUserRepository.count({
+      where: { roomId, hasGuessed: false },
+    });
+    if (remaining > 0) {
+      return;
+    }
+
+    await this.roomRepository
+      .createQueryBuilder()
+      .update(Room)
+      .set({ status: RoomStatus.FINISHED, finishedAt })
+      .where('id = :id', { id: roomId })
+      .andWhere('status = :inProgress', { inProgress: RoomStatus.IN_PROGRESS })
+      .andWhere('"finishedAt" IS NULL')
+      .execute();
   }
 
   /**
