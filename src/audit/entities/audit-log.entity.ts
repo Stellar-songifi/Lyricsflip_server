@@ -47,9 +47,13 @@ export class AuditLog {
   @Column({ type: 'jsonb', nullable: true })
   payload: Record<string, unknown> | null;
 
-  @Column({ nullable: true })
-  ip: string | null;
-
+  /**
+   * Identifying IP data is NOT stored on this row. `audit_logs` is
+   * append-only (enforced by a database trigger), so the IP lives in the
+   * separate, mutable `audit_log_ips` side table keyed by this row's id.
+   * That lets the retention job expire identifying data without ever
+   * updating an audit event. See `AuditLogIp`.
+   */
   @CreateDateColumn({ type: 'timestamptz' })
   timestamp: Date;
 }

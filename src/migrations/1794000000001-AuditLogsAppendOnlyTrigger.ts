@@ -1,6 +1,19 @@
 import { MigrationInterface, QueryRunner } from 'typeorm';
 
-/** Database-level append-only protection for audit_logs. */
+/**
+ * Database-level append-only protection for audit_logs.
+ *
+ * ORDERING NOTE (duplicate timestamp group 1794000000000):
+ * This file shares the timestamp prefix `1794000000000` with
+ * `ScrubAuditLogPasswords1794000000002`. Filesystem ordering of same-timestamp
+ * migrations is not guaranteed, so the dependency is made explicit here:
+ * the scrub migration drops and recreates the `audit_logs_append_only`
+ * trigger, therefore it MUST run before this migration installs the final
+ * trigger. `up()` below is idempotent (it drops any pre-existing trigger and
+ * function before creating them), so it converges to the same schema whether
+ * or not the scrub migration ran first. New collisions in this timestamp
+ * group are rejected by the migration check.
+ */
 export class AuditLogsAppendOnlyTrigger1794000000005
   implements MigrationInterface
 {
@@ -14,6 +27,11 @@ export class AuditLogsAppendOnlyTrigger1794000000005
       END;
       $$ LANGUAGE plpgsql
     `);
+    // Idempotent: the scrub migration (same timestamp group) may already have
+    // installed the trigger, so drop it first to keep ordering deterministic.
+    await queryRunner.query(
+      `DROP TRIGGER IF EXISTS audit_logs_append_only ON "audit_logs"`,
+    );
     await queryRunner.query(`
       CREATE TRIGGER audit_logs_append_only
       BEFORE UPDATE OR DELETE ON "audit_logs"
@@ -45,6 +63,14 @@ export class AuditLogsAppendOnlyTrigger1794000000005
  * bypass: it drops the trigger, scrubs the offending keys from `payload`, and
  * recreates the trigger. The bypass is scoped to this migration only; the
  * append-only guarantee is restored before the migration completes.
+ *
+ * ORDERING NOTE (duplicate timestamp group 1794000000000):
+ * This file shares the timestamp prefix `1794000000000` with
+ * `AuditLogsAppendOnlyTrigger1794000000005`. This migration MUST run before
+ * the append-only trigger migration; it is written to be safe either way
+ * (it drops the trigger before scrubbing and recreates it in `finally`), and
+ * the trigger migration is idempotent, so fresh databases and pre-group
+ * installations converge to the same schema regardless of filesystem order.
  *
  * NOTE: `down()` is intentionally a no-op — scrubbed plaintext secrets cannot
  * (and must not) be restored.

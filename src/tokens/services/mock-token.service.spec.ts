@@ -363,4 +363,161 @@ describe('MockTokenService', () => {
       expect(result.txHash).toBe('mock:abc');
     });
   });
+
+  describe('concurrent balance changes across separate wagers', () => {
+    /**
+     * Simulates independent database connections by giving each wager its own
+     * transactional manager backed by a shared, lock-aware balance store.
+     * Locks are acquired in the service's documented order (ascending user id)
+     * so opposite player ordering cannot deadlock.
+     */
+    const createSharedStore = (initial: Record<string, bigint>) => {
+      const balances = new Map<string, bigint>(
+        Object.entries(initial).map(([id, value]) => [id, value]),
+      );
+      const heldLocks = new Map<string, Promise<void>>();
+
+      const acquireLock = async (id: string): Promise<void> => {
+        const previous = heldLocks.get(id) ?? Promise.resolve();
+        let release!: () => void;
+        const current = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        heldLocks.set(
+          id,
+          previous.then(() => current),
+        );
+        await previous;
+        // Release on the next microtask tick once the caller is done.
+        queueMicrotask(() => release());
+      };
+
+      const createManager = (): EntityManager =>
+        ({
+          findOne: jest.fn(
+            async (_entity: unknown, options: { where: { id: string } }) => {
+              const id = options.where.id;
+              await acquireLock(id);
+              const balance = balances.get(id);
+              if (balance === undefined) return null;
+              return { ...baseUser, id, mockBalance: balance } as User;
+            },
+          ),
+          save: jest.fn(async (entity: User) => {
+            balances.set(entity.id, entity.mockBalance);
+            return entity;
+          }),
+        }) as any;
+
+      return { balances, createManager };
+    };
+
+    const runWithManager = (
+      manager: EntityManager,
+      callback: () => Promise<unknown>,
+    ) => {
+      mockUserRepository.manager.transaction.mockImplementationOnce(
+        (cb: (m: EntityManager) => unknown) => cb(manager),
+      );
+      return callback();
+    };
+
+    it('completes paired stakes for overlapping wagers with opposite player order', async () => {
+      const store = createSharedStore({
+        [PLAYER_A]: toStroops('100'),
+        [PLAYER_B]: toStroops('100'),
+      });
+
+      const wagerOne: EscrowContext = {
+        ...context,
+        sessionId: `session-${Math.random().toString(36).slice(2)}`,
+      };
+      const wagerTwo: EscrowContext = {
+        ...context,
+        sessionId: `session-${Math.random().toString(36).slice(2)}`,
+      };
+
+      await service.openEscrow(wagerOne);
+      await service.openEscrow(wagerTwo);
+
+      const managerOne = store.createManager();
+      const managerTwo = store.createManager();
+
+      const operations = Promise.all([
+        runWithManager(managerOne, async () => {
+          await service.stakeTokens(PLAYER_A, wagerOne);
+          await service.stakeTokens(PLAYER_B, wagerOne);
+        }),
+        runWithManager(managerTwo, async () => {
+          await service.stakeTokens(PLAYER_B, wagerTwo);
+          await service.stakeTokens(PLAYER_A, wagerTwo);
+        }),
+      ]);
+
+      await expect(
+        Promise.race([
+          operations,
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('deadlock timeout')), 2000),
+          ),
+        ]),
+      ).resolves.toBeUndefined();
+
+      const outstandingStakes = STAKE * 4n;
+      const total = store.balances.get(PLAYER_A)! + store.balances.get(PLAYER_B)!;
+      expect(total + outstandingStakes).toBe(toStroops('200'));
+      expect(store.balances.get(PLAYER_A)).toBe(toStroops('80'));
+      expect(store.balances.get(PLAYER_B)).toBe(toStroops('80'));
+    });
+
+    it('completes paired refund and grant operations with opposite player order', async () => {
+      const store = createSharedStore({
+        [PLAYER_A]: toStroops('100'),
+        [PLAYER_B]: toStroops('100'),
+      });
+
+      const wagerOne: EscrowContext = {
+        ...context,
+        sessionId: `session-${Math.random().toString(36).slice(2)}`,
+      };
+      const wagerTwo: EscrowContext = {
+        ...context,
+        sessionId: `session-${Math.random().toString(36).slice(2)}`,
+      };
+
+      await service.openEscrow(wagerOne);
+      await service.openEscrow(wagerTwo);
+
+      const setupManager = store.createManager();
+      await runWithManager(setupManager, async () => {
+        await service.stakeTokens(PLAYER_A, wagerOne);
+        await service.stakeTokens(PLAYER_B, wagerOne);
+        await service.stakeTokens(PLAYER_A, wagerTwo);
+        await service.stakeTokens(PLAYER_B, wagerTwo);
+      });
+
+      const managerOne = store.createManager();
+      const managerTwo = store.createManager();
+
+      const operations = Promise.all([
+        runWithManager(managerOne, () => service.refundEscrow(wagerOne)),
+        runWithManager(managerTwo, () => service.refundEscrow(wagerTwo)),
+      ]);
+
+      await expect(
+        Promise.race([
+          operations,
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('deadlock timeout')), 2000),
+          ),
+        ]),
+      ).resolves.toBeDefined();
+
+      const outstandingStakes = 0n;
+      const total = store.balances.get(PLAYER_A)! + store.balances.get(PLAYER_B)!;
+      expect(total + outstandingStakes).toBe(toStroops('200'));
+      expect(store.balances.get(PLAYER_A)).toBe(toStroops('100'));
+      expect(store.balances.get(PLAYER_B)).toBe(toStroops('100'));
+    });
+  });
 });

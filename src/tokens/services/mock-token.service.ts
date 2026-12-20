@@ -42,6 +42,21 @@ import type { SettlementMode } from '../../stellar/stellar.config';
  * `WagerService.createWager` persists the `PENDING` wager row *before* calling
  * {@link openEscrow}, so opening escrow adopts that row and moves it to
  * `AWAITING_STAKES` rather than inserting a second one.
+ *
+ * ## Lock ordering
+ *
+ * Every transaction in this service acquires row locks in one canonical global
+ * order, so overlapping operations (e.g. two wagers sharing a participant, or a
+ * settlement racing a grant) can never deadlock:
+ *
+ *   1. `users` rows, ordered by ascending `id` (lexicographic);
+ *   2. `wagers` rows, ordered by ascending `sessionId` (lexicographic).
+ *
+ * All locks are taken with `SELECT ... FOR UPDATE` (`pessimistic_write`).
+ * Helpers {@link lockUsers} and {@link lockWagers} sort and de-duplicate the
+ * requested keys before issuing the queries, and every code path in this
+ * service goes through them — never lock a wager before a user, and never lock
+ * users in an arbitrary order.
  */
 @Injectable()
 export class MockTokenService implements ITokenService {
@@ -60,7 +75,7 @@ export class MockTokenService implements ITokenService {
     try {
       await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
-          const wager = await this.lockWager(manager, context.sessionId);
+          const [wager] = await this.lockWagers(manager, [context.sessionId]);
 
           if (!wager) {
             throw new NoPotError(context.sessionId);
@@ -123,7 +138,16 @@ export class MockTokenService implements ITokenService {
     try {
       const newBalance = await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
-          const wager = await this.lockWager(manager, context.sessionId);
+          // Canonical lock order: users (sorted by id) first, then wagers
+          // (sorted by sessionId).
+          const users = await this.lockUsers(manager, [userId]);
+          const user = users.get(userId);
+
+          if (!user) {
+            throw new NotFoundException(`User with ID ${userId} not found`);
+          }
+
+          const [wager] = await this.lockWagers(manager, [context.sessionId]);
 
           if (!wager) {
             throw new NoPotError(context.sessionId);
@@ -143,8 +167,6 @@ export class MockTokenService implements ITokenService {
           ) {
             throw new AlreadyStakedError();
           }
-
-          const user = await this.lockUser(manager, userId);
 
           if (!isAtLeast(user.mockBalance, context.stake)) {
             throw new InsufficientBalanceError(user.mockBalance, context.stake);
@@ -182,7 +204,8 @@ export class MockTokenService implements ITokenService {
         error instanceof NoPotError ||
         error instanceof PotSettledError ||
         error instanceof AlreadyStakedError ||
-        error instanceof InvalidPotStateError
+        error instanceof InvalidPotStateError ||
+        error instanceof NotFoundException
       ) {
         return this.failure(error.message);
       }
@@ -218,7 +241,16 @@ export class MockTokenService implements ITokenService {
     try {
       const newBalance = await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
-          const wager = await this.lockWager(manager, context.sessionId);
+          // Canonical lock order: users (sorted by id) first, then wagers
+          // (sorted by sessionId).
+          const users = await this.lockUsers(manager, [winnerId]);
+          const winner = users.get(winnerId);
+
+          if (!winner) {
+            throw new NotFoundException(`User with ID ${winnerId} not found`);
+          }
+
+          const [wager] = await this.lockWagers(manager, [context.sessionId]);
 
           if (!wager) {
             throw new NoPotError(context.sessionId);
@@ -232,7 +264,6 @@ export class MockTokenService implements ITokenService {
             throw new BothMustStakeError();
           }
 
-          const winner = await this.lockUser(manager, winnerId);
           winner.mockBalance = addStroops(winner.mockBalance, payout);
           await manager.save(winner);
 
@@ -254,7 +285,8 @@ export class MockTokenService implements ITokenService {
       if (
         error instanceof NoPotError ||
         error instanceof PotSettledError ||
-        error instanceof BothMustStakeError
+        error instanceof BothMustStakeError ||
+        error instanceof NotFoundException
       ) {
         return this.failure(error.message);
       }
@@ -273,7 +305,16 @@ export class MockTokenService implements ITokenService {
     try {
       const refunded = await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
-          const wager = await this.lockWager(manager, context.sessionId);
+          // Canonical lock order: users (sorted by id) first, then wagers
+          // (sorted by sessionId). Both players are locked up front in sorted
+          // id order so concurrent refunds of overlapping wagers cannot
+          // deadlock on the participant rows.
+          const users = await this.lockUsers(manager, [
+            context.playerAId,
+            context.playerBId,
+          ]);
+
+          const [wager] = await this.lockWagers(manager, [context.sessionId]);
 
           if (!wager) {
             throw new NoPotError(context.sessionId);
@@ -288,7 +329,12 @@ export class MockTokenService implements ITokenService {
           if (wager.playerBStakeTxHash) refunds.push(context.playerBId);
 
           for (const userId of refunds) {
-            const user = await this.lockUser(manager, userId);
+            const user = users.get(userId);
+
+            if (!user) {
+              throw new NotFoundException(`User with ID ${userId} not found`);
+            }
+
             user.mockBalance = addStroops(user.mockBalance, context.stake);
             await manager.save(user);
           }
@@ -309,7 +355,11 @@ export class MockTokenService implements ITokenService {
         message: `Refunded ${fromStroops(context.stake)} LYRIC to ${refunded} player(s)`,
       };
     } catch (error) {
-      if (error instanceof NoPotError || error instanceof PotSettledError) {
+      if (
+        error instanceof NoPotError ||
+        error instanceof PotSettledError ||
+        error instanceof NotFoundException
+      ) {
         return this.failure(error.message);
       }
 
@@ -368,7 +418,14 @@ export class MockTokenService implements ITokenService {
     try {
       const newBalance = await this.userRepository.manager.transaction(
         async (manager: EntityManager) => {
-          const user = await this.lockUser(manager, userId);
+          // Canonical lock order: users (sorted by id) first, then wagers
+          // (sorted by sessionId). This path only touches a user row.
+          const users = await this.lockUsers(manager, [userId]);
+          const user = users.get(userId);
+
+          if (!user) {
+            throw new NotFoundException(`User with ID ${userId} not found`);
+          }
 
           user.mockBalance =
             mode === 'set'
@@ -426,32 +483,53 @@ export class MockTokenService implements ITokenService {
     return isAtLeast(user.mockBalance, amount);
   }
 
-  private async lockUser(
+  /**
+   * Lock one or more `users` rows in the canonical global lock order
+   * (ascending `id`). Duplicate ids are collapsed. Returns a map keyed by id;
+   * ids that do not exist are simply absent from the map.
+   */
+  private async lockUsers(
     manager: EntityManager,
-    userId: string,
-  ): Promise<User> {
-    const user = await manager
-      .createQueryBuilder(User, 'user')
-      .setLock('pessimistic_write')
-      .where('user.id = :userId', { userId })
-      .getOne();
+    userIds: string[],
+  ): Promise<Map<string, User>> {
+    const sortedIds = [...new Set(userIds)].sort();
 
-    if (!user) {
-      throw new NotFoundException(`User with ID ${userId} not found`);
+    if (sortedIds.length === 0) {
+      return new Map();
     }
 
-    return user;
+    const users = await manager
+      .createQueryBuilder(User, 'user')
+      .setLock('pessimistic_write')
+      .where('user.id IN (:...userIds)', { userIds: sortedIds })
+      .orderBy('user.id', 'ASC')
+      .getMany();
+
+    return new Map(users.map((user) => [user.id, user]));
   }
 
-  private async lockWager(
+  /**
+   * Lock one or more `wagers` rows in the canonical global lock order
+   * (ascending `sessionId`). Duplicate session ids are collapsed. Returns the
+   * locked wagers in ascending `sessionId` order; session ids that do not
+   * exist are simply absent.
+   */
+  private async lockWagers(
     manager: EntityManager,
-    sessionId: string,
-  ): Promise<Wager | null> {
+    sessionIds: string[],
+  ): Promise<Wager[]> {
+    const sortedIds = [...new Set(sessionIds)].sort();
+
+    if (sortedIds.length === 0) {
+      return [];
+    }
+
     return manager
       .createQueryBuilder(Wager, 'wager')
       .setLock('pessimistic_write')
-      .where('wager.sessionId = :sessionId', { sessionId })
-      .getOne();
+      .where('wager.sessionId IN (:...sessionIds)', { sessionIds: sortedIds })
+      .orderBy('wager.sessionId', 'ASC')
+      .getMany();
   }
 
   private failure(message: string): TokenTransactionResult {

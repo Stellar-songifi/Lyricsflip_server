@@ -13,6 +13,7 @@ import {
   GameMode,
 } from '../entities/game-session.entity';
 import { ApiProperty } from '@nestjs/swagger';
+import { getTokenDecimals } from '../../common/utils/amount.util';
 
 /**
  * Responsible-play policy for wagers.
@@ -31,13 +32,34 @@ export const WAGER_MAX_STAKE = '10000';
 export const WAGER_MAX_OPEN_PER_USER = 10;
 
 /**
- * Parse a decimal LYRIC string into a scaled integer (7 decimal places) so
- * that range comparisons avoid floating-point rounding.
+ * Parse a decimal LYRIC string into a scaled integer using the configured
+ * token precision so that range comparisons avoid floating-point rounding.
+ *
+ * Excess fractional digits are rejected rather than silently truncated.
  */
-export function parseStakeToScaled(value: string): bigint {
+export function parseStakeToScaled(
+  value: string,
+  decimals: number = getTokenDecimals(),
+): bigint {
   const [whole, fraction = ''] = value.split('.');
-  const paddedFraction = (fraction + '0000000').slice(0, 7);
-  return BigInt(whole) * 10_000_000n + BigInt(paddedFraction);
+  if (fraction.length > decimals) {
+    throw new Error(
+      `Amount "${value}" has more than ${decimals} decimal places`,
+    );
+  }
+  const scale = 10n ** BigInt(decimals);
+  const paddedFraction = fraction.padEnd(decimals, '0');
+  return BigInt(whole) * scale + (paddedFraction ? BigInt(paddedFraction) : 0n);
+}
+
+/**
+ * Build the decimal-string validation pattern for the configured token
+ * precision. When decimals is 0, only whole numbers are accepted.
+ */
+export function buildStakeAmountPattern(decimals: number): RegExp {
+  return decimals > 0
+    ? new RegExp(`^\\d+(\\.\\d{1,${decimals}})?$`)
+    : /^\d+$/;
 }
 
 export class CreateGameSessionDto {
@@ -92,9 +114,9 @@ export class CreateGameSessionDto {
   })
   @IsOptional()
   @IsString()
-  @Matches(/^\d+(\.\d{1,7})?$/, {
-    message:
-      'wagerAmount must be a non-negative decimal with at most 7 decimal places',
+  @Matches(buildStakeAmountPattern(getTokenDecimals()), {
+    message: () =>
+      `wagerAmount must be a non-negative decimal with at most ${getTokenDecimals()} decimal places`,
   })
   wagerAmount?: string;
 }

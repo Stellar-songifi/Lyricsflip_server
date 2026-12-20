@@ -99,10 +99,12 @@ export function fromStroops(stroops: Stroops): string {
   const base = 10n ** BigInt(decimals);
 
   const whole = magnitude / base;
-  const fraction = (magnitude % base)
-    .toString()
-    .padStart(decimals, '0')
-    .replace(/0+$/, '');
+  const fraction = decimals > 0
+    ? (magnitude % base)
+        .toString()
+        .padStart(decimals, '0')
+        .replace(/0+$/, '')
+    : '';
 
   return `${negative ? '-' : ''}${whole}.${fraction || '0'}`;
 }

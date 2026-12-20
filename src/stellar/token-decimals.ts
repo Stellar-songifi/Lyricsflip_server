@@ -136,3 +136,12 @@ export function getTokenDecimals(
   const service = new TokenDecimalsService(config);
   return service.onModuleInit().then(() => service.getDecimals());
 }
+
+/**
+ * Synchronous accessor for the configured token precision. This is the single
+ * source of truth used by validation, metadata and formatting so they can
+ * never disagree about how many decimals a token has.
+ */
+export function getConfiguredTokenDecimals(): number {
+  return new TokenDecimalsService(new ConfigService()).getDecimals();
+}
