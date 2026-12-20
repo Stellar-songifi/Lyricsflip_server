@@ -41,7 +41,7 @@ describe('R4-075: finish reasons', () => {
     const at = new Date();
     expect(
       decidePlayedMatch({ firstId: 'a', secondId: 'b', firstPoints: 1, secondPoints: 3, firstAt: at, secondAt: at }),
-    ).toEqual({ winnerId: 'b', reason: 'played' });
+    ).toEqual({ winnerId: 'b', reason: 'played', decidedBy: 'points' });
   });
 
   it('two empty slots are reported as empty', () => {
@@ -95,7 +95,8 @@ describe('R4-069: empty catalogue', () => {
 
 describe('R4-070: scheduler isolation', () => {
   it('a failing first bracket leaves the second able to start', async () => {
-    const db = { query: jest.fn(async () => [{ id: 'a' }, { id: 'b' }]) };
+    // First query: persisted pending notifications (none); second: due ids.
+    const db = { query: jest.fn().mockResolvedValueOnce([]).mockResolvedValue([{ id: 'a' }, { id: 'b' }]) };
     const svc = service(db) as any;
     svc.processOne = jest.fn(async (id: string) => {
       if (id === 'a') throw new Error('boom');
@@ -111,7 +112,16 @@ describe('R4-070: scheduler isolation', () => {
   });
 
   it('retrying a notification does not reseed the bracket', async () => {
-    const db = { query: jest.fn().mockResolvedValueOnce([{ id: 'a' }]).mockResolvedValue([]) };
+    // Tick 1: no pending, 'a' due. Tick 2: 'a' pending (marker persisted
+    // because delivery failed), nothing due.
+    const db = {
+      query: jest
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([{ id: 'a' }])
+        .mockResolvedValueOnce([{ id: 'a' }])
+        .mockResolvedValue([]),
+    };
     const svc = service(db) as any;
     svc.processOne = jest.fn(async () => true);
     svc.notify = jest.fn().mockRejectedValueOnce(new Error('socket down')).mockResolvedValue(undefined);
@@ -121,6 +131,5 @@ describe('R4-070: scheduler isolation', () => {
 
     expect(svc.processOne).toHaveBeenCalledTimes(1);
     expect(svc.notify).toHaveBeenCalledTimes(2);
-    expect(svc.pendingNotifications.size).toBe(0);
   });
 });

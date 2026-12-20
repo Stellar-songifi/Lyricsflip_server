@@ -5,6 +5,8 @@ import {
   HttpCode,
   Param,
   ParseUUIDPipe,
+  Body,
+  Headers,
   Post,
   Query,
 } from '@nestjs/common';
@@ -40,8 +42,13 @@ export class SocialController {
   }
 
   @Post('matchmaking/queue')
-  enqueue(@GetUser() user: User) {
-    return this.social.enqueue(user.id);
+  enqueue(
+    @GetUser() user: User,
+    @Headers('idempotency-key') idempotencyKey?: string,
+    @Body() body?: { operationId?: string },
+  ) {
+    // R4-065: the client sends the same key on every retry of one join.
+    return this.social.enqueue(user.id, idempotencyKey || body?.operationId);
   }
 
   @Get('matchmaking/queue')
