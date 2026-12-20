@@ -16,6 +16,21 @@ export class WagerViewDto {
   @ApiProperty({ format: 'uuid' }) sessionId: string;
   @ApiProperty({ type: WagerAmountDto }) stake: WagerAmountDto;
   @ApiProperty({ type: WagerAmountDto }) totalPot: WagerAmountDto;
+  @ApiProperty({
+    type: WagerAmountDto,
+    description: 'Gross pot before any platform fee is deducted.',
+  })
+  grossPot: WagerAmountDto;
+  @ApiProperty({
+    type: WagerAmountDto,
+    description: 'Platform fee deducted from the gross pot (zero for refunds).',
+  })
+  platformFee: WagerAmountDto;
+  @ApiProperty({
+    type: WagerAmountDto,
+    description: 'Net payout actually transferred to the winner (or refunded).',
+  })
+  netPayout: WagerAmountDto;
   @ApiProperty({ type: String, nullable: true }) opponentUsername:
     | string
     | null;
@@ -28,6 +43,20 @@ export class WagerViewDto {
   playerBStake: WagerTransactionDto | null;
   @ApiProperty({ type: WagerTransactionDto, nullable: true })
   settlement: WagerTransactionDto | null;
+  @ApiProperty({
+    type: String,
+    nullable: true,
+    description:
+      'Stellar network snapshotted when the wager was recorded; used for explorer links.',
+  })
+  network: string | null;
+  @ApiProperty({
+    type: Number,
+    nullable: true,
+    description:
+      'Token decimals snapshotted when the wager was recorded; used for display formatting.',
+  })
+  decimals: number | null;
   @ApiProperty({
     type: Number,
     nullable: true,

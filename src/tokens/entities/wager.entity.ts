@@ -211,6 +211,51 @@ export class Wager {
   @Column({ type: 'timestamptz', nullable: true })
   stakeDeadline?: Date | null;
 
+  /**
+   * Ledger sequence at which the claim deadline for this wager's pot expires.
+   *
+   * Persisted when the pot opens so that historical wager pages can be rendered
+   * without any on-chain `getPot` lookups.
+   */
+  @Column({ type: 'int', nullable: true })
+  claimDeadlineLedger?: number | null;
+
+  /**
+   * Stellar network this wager was recorded against (e.g. `testnet`,
+   * `mainnet`). Snapshotted so explorer links on historical rows do not change
+   * when the configured network is switched.
+   */
+  @Column({ type: 'varchar', length: 32, nullable: true })
+  network?: string | null;
+
+  /**
+   * Token decimals in effect when this wager was recorded. Snapshotted so
+   * stored base units render identically after a decimals configuration change.
+   */
+  @Column({ type: 'int', nullable: true })
+  tokenDecimals?: number | null;
+
+  /**
+   * Gross amount (in token base units) confirmed as transferred by the
+   * settlement transaction. Null when unknown (e.g. legacy rows).
+   */
+  @Column({ type: 'bigint', nullable: true })
+  grossStroops?: string | null;
+
+  /**
+   * Platform fee (in token base units) deducted from the gross pot during
+   * settlement. Null when unknown (e.g. legacy rows).
+   */
+  @Column({ type: 'bigint', nullable: true })
+  feeStroops?: string | null;
+
+  /**
+   * Net amount (in token base units) actually received by the winner or
+   * returned to players on refund. Null when unknown (e.g. legacy rows).
+   */
+  @Column({ type: 'bigint', nullable: true })
+  netStroops?: string | null;
+
   @CreateDateColumn({ type: 'timestamptz' })
   createdAt: Date;
 

@@ -434,3 +434,118 @@ fn fee_receiver_gets_the_documented_cut() {
     assert_eq!(s.token.balance(&s.player_a), 1_195);
     assert_eq!(s.token.balance(&s.contract_id), 0);
 }
+
+#[test]
+fn fee_changed_after_open_does_not_affect_an_open_pot() {
+    let s = setup(1_000);
+    let id = session(&s.env);
+    let receiver = Address::generate(&s.env);
+
+    // Pot opens with a 250 bps fee (5 stroops on a 200-stroop pot).
+    s.client.set_fee(&250);
+    s.client.set_fee_receiver(&receiver);
+    s.client.open_pot(&id, &s.player_a, &s.player_b, &100);
+    s.client.stake(&id, &s.player_a);
+    s.client.stake(&id, &s.player_b);
+
+    // The fee is raised after the pot was opened; the open-time snapshot wins.
+    s.client.set_fee(&MAX_FEE_BPS);
+
+    let payout = s.client.resolve(&id, &s.player_a);
+
+    assert_eq!(s.token.balance(&receiver), 5);
+    assert_eq!(payout, 195);
+    assert_eq!(s.token.balance(&s.player_a), 1_195);
+    assert_eq!(s.token.balance(&s.contract_id), 0);
+}
+
+#[test]
+fn new_pots_use_the_updated_fee_terms() {
+    let s = setup(1_000);
+    let receiver = Address::generate(&s.env);
+    let first = session(&s.env);
+    let second = session(&s.env);
+
+    s.client.set_fee(&250);
+    s.client.set_fee_receiver(&receiver);
+    s.client.open_pot(&first, &s.player_a, &s.player_b, &100);
+
+    // Update the fee before opening the second pot.
+    s.client.set_fee(&500);
+    s.client.open_pot(&second, &s.player_a, &s.player_b, &100);
+
+    for id in [&first, &second] {
+        s.client.stake(id, &s.player_a);
+        s.client.stake(id, &s.player_b);
+    }
+
+    let first_payout = s.client.resolve(&first, &s.player_a);
+    let second_payout = s.client.resolve(&second, &s.player_a);
+
+    // First pot: 250 bps of 200 = 5 stroops fee.
+    assert_eq!(first_payout, 195);
+    // Second pot: 500 bps of 200 = 10 stroops fee.
+    assert_eq!(second_payout, 190);
+    assert_eq!(s.token.balance(&receiver), 15);
+    assert_eq!(s.token.balance(&s.contract_id), 0);
+}
+
+#[test]
+fn refunds_remain_fee_free_after_a_fee_change() {
+    let s = setup(1_000);
+    let id = session(&s.env);
+    let receiver = Address::generate(&s.env);
+
+    s.client.set_fee(&250);
+    s.client.set_fee_receiver(&receiver);
+    s.client.open_pot(&id, &s.player_a, &s.player_b, &100);
+    s.client.stake(&id, &s.player_a);
+    s.client.stake(&id, &s.player_b);
+
+    // Raise the fee after opening; refunds must still return full stakes.
+    s.client.set_fee(&MAX_FEE_BPS);
+    s.client.refund(&id);
+
+    assert_eq!(s.token.balance(&s.player_a), 1_000);
+    assert_eq!(s.token.balance(&s.player_b), 1_000);
+    assert_eq!(s.token.balance(&receiver), 0);
+    assert_eq!(s.token.balance(&s.contract_id), 0);
+    assert_eq!(s.client.get_pot(&id).status, PotStatus::Refunded);
+}
+
+#[test]
+fn migration_backfills_legacy_pots_with_the_current_fee() {
+    let s = setup(1_000);
+    let id = session(&s.env);
+    let receiver = Address::generate(&s.env);
+
+    s.client.set_fee(&250);
+    s.client.set_fee_receiver(&receiver);
+
+    // Simulate a legacy pot written before the fee snapshot field existed.
+    s.env.as_contract(&s.contract_id, || {
+        let legacy = Pot {
+            player_a: s.player_a.clone(),
+            player_b: s.player_b.clone(),
+            stake: 100,
+            status: PotStatus::Open,
+            fee_bps: 0,
+        };
+        s.env.storage().persistent().set(&DataKey::Pot(id.clone()), &legacy);
+    });
+
+    // The migration fixture backfills the snapshot from the current config.
+    s.client.migrate_pots(&id);
+
+    s.client.stake(&id, &s.player_a);
+    s.client.stake(&id, &s.player_b);
+
+    // Changing the fee after migration must not affect the backfilled pot.
+    s.client.set_fee(&MAX_FEE_BPS);
+
+    let payout = s.client.resolve(&id, &s.player_a);
+
+    assert_eq!(s.token.balance(&receiver), 5);
+    assert_eq!(payout, 195);
+    assert_eq!(s.token.balance(&s.contract_id), 0);
+}

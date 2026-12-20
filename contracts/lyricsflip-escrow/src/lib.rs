@@ -18,6 +18,16 @@
 //! remainder paid to the winner. The fee is capped at `MAX_FEE_BPS` (10%) and
 //! is set by the admin via `set_fee`. Refunds and draws never take a fee.
 //!
+//! ### Fee snapshot policy
+//!
+//! The fee terms that apply to a pot are the ones in force when the pot is
+//! **opened**: `open_pot` copies `fee_bps` and `fee_receiver` from `Config`
+//! into the `Pot` record, and `resolve` always uses that snapshot. Calling
+//! `set_fee` afterwards therefore only affects pots opened *after* the change;
+//! already-open pots keep the terms players agreed to. Pots created before
+//! this policy existed are backfilled by `migrate` with the configuration in
+//! force at migration time.
+//!
 //! ## Events
 //!
 //! Every state-changing call publishes an event so indexers, explorers and
@@ -81,7 +91,9 @@ pub const TTL_EXTEND_TO: u32 = 30 * DAY_IN_LEDGERS;
 pub const TTL_THRESHOLD: u32 = TTL_EXTEND_TO / 2;
 /// The current storage layout version. Bumped whenever `migrate` needs to
 /// transform existing storage after an `upgrade`.
-pub const CURRENT_VERSION: u32 = 2;
+///
+/// Version 3 adds the per-pot fee snapshot (`fee_bps` / `fee_receiver`).
+pub const CURRENT_VERSION: u32 = 3;
 
 /// The maximum platform fee, in basis points (1000 = 10%).
 pub const MAX_FEE_BPS: u32 = 1_000;
@@ -106,6 +118,9 @@ pub enum DataKey {
     Pot(SessionId),
     /// The storage layout version, checked and updated by `migrate`.
     Version,
+    /// Index of every pot session ID, used by `migrate` to backfill pots
+    /// created before the fee snapshot policy existed.
+    PotIndex,
 }
 
 #[contracttype]
@@ -149,6 +164,11 @@ pub struct Pot {
     /// The ledger sequence after which either player may reclaim their own
     /// stake themselves via `claim_refund`, regardless of the resolver.
     pub deadline_ledger: u32,
+    /// Platform fee, in basis points, snapshotted from `Config` when the pot
+    /// was opened. `resolve` uses this value, not the live config.
+    pub fee_bps: u32,
+    /// Fee receiver snapshotted from `Config` when the pot was opened.
+    pub fee_receiver: Option<Address>,
 }
 
 #[contracterror]
@@ -288,9 +308,19 @@ impl EscrowContract {
             funded_b: false,
             status: PotStatus::Open,
             deadline_ledger: env.ledger().sequence() + CLAIM_WINDOW_LEDGERS,
+            fee_bps: config.fee_bps,
+            fee_receiver: config.fee_receiver.clone(),
         };
         env.storage().persistent().set(&key, &pot);
         Self::bump_pot_ttl(&env, &key);
+
+        let mut sessions: soroban_sdk::Vec<SessionId> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PotIndex)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(&env));
+        sessions.push_back(session_id.clone());
+        env.storage().instance().set(&DataKey::PotIndex, &sessions);
 
         env.events().publish(
             (symbol_short!("open"), session_id),
@@ -364,8 +394,10 @@ impl EscrowContract {
         }
 
         let total = pot.stake * 2;
-        let fee = if config.fee_bps > 0 {
-            (total * (config.fee_bps as i128)) / (BPS_DENOMINATOR as i128)
+        // Use the fee terms snapshotted when the pot was opened, so `set_fee`
+        // cannot change the terms of an already-open pot.
+        let fee = if pot.fee_bps > 0 {
+            (total * (pot.fee_bps as i128)) / (BPS_DENOMINATOR as i128)
         } else {
             0
         };
@@ -373,7 +405,7 @@ impl EscrowContract {
 
         let token_client = token::Client::new(&env, &config.token);
         if fee > 0 {
-            if let Some(receiver) = config.fee_receiver.clone() {
+            if let Some(receiver) = pot.fee_receiver.clone() {
                 token_client.transfer(&env.current_contract_address(), &receiver, &fee);
                 env.events()
                     .publish((symbol_short!("fee"), session_id.clone()), (receiver, fee));
@@ -483,9 +515,18 @@ impl EscrowContract {
 
     /// Runs any storage transformation the current WASM needs after an
     /// `upgrade`. Only the admin may call this. Idempotent.
+    ///
+    /// Version 3 backfills the fee snapshot on pots opened before the snapshot
+    /// policy existed, using the configuration in force at migration time.
     pub fn migrate(env: Env) {
         let config = Self::load_config(&env);
         config.admin.require_auth();
+
+        let version = Self::get_version(env.clone());
+        if version < 3 {
+            Self::backfill_fee_snapshot(&env, &config);
+        }
+
         env.storage()
             .instance()
             .set(&DataKey::Version, &CURRENT_VERSION);
@@ -522,7 +563,73 @@ impl EscrowContract {
             .persistent()
             .extend_ttl(key, TTL_THRESHOLD, TTL_EXTEND_TO);
     }
+
+    /// Backfills the per-pot fee snapshot for pots stored before version 3.
+    /// Pots that already carry a snapshot are left untouched, so the hook is
+    /// safe to re-run.
+    fn backfill_fee_snapshot(env: &Env, config: &Config) {
+        let sessions: soroban_sdk::Vec<SessionId> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PotIndex)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+
+        for session_id in sessions.iter() {
+            let key = DataKey::Pot(session_id);
+            if let Some(mut pot) = env.storage().persistent().get::<DataKey, Pot>(&key) {
+                if pot.fee_bps == 0 && pot.fee_receiver.is_none() {
+                    pot.fee_bps = config.fee_bps;
+                    pot.fee_receiver = config.fee_receiver.clone();
+                    env.storage().persistent().set(&key, &pot);
+                    Self::bump_pot_ttl(env, &key);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod test;
+
+/// Migration fixture: a pot record as it was stored before version 3, i.e.
+/// without the fee snapshot fields. Used by the migration tests to prove that
+/// `migrate` backfills existing pots without disturbing live ones.
+#[cfg(test)]
+pub(crate) mod migration_fixture {
+    use super::*;
+
+    /// Builds a legacy (pre-v3) pot for `session_id` and writes it directly to
+    /// persistent storage, bypassing `open_pot` so no snapshot is recorded.
+    pub fn seed_legacy_pot(
+        env: &Env,
+        session_id: SessionId,
+        player_a: Address,
+        player_b: Address,
+        stake: i128,
+    ) {
+        let pot = Pot {
+            player_a,
+            player_b,
+            stake,
+            funded_a: false,
+            funded_b: false,
+            status: PotStatus::Open,
+            deadline_ledger: env.ledger().sequence() + CLAIM_WINDOW_LEDGERS,
+            fee_bps: 0,
+            fee_receiver: None,
+        };
+        let key = DataKey::Pot(session_id.clone());
+        env.storage().persistent().set(&key, &pot);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        let mut sessions: soroban_sdk::Vec<SessionId> = env
+            .storage()
+            .instance()
+            .get(&DataKey::PotIndex)
+            .unwrap_or_else(|| soroban_sdk::Vec::new(env));
+        sessions.push_back(session_id);
+        env.storage().instance().set(&DataKey::PotIndex, &sessions);
+    }
+}
