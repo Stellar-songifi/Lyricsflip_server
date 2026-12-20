@@ -54,7 +54,12 @@ wait_for_database
 
 if [ "${RUN_MIGRATIONS:-false}" = "true" ]; then
   echo "[entrypoint] running migrations"
+  # TypeORM records applied migrations in the "migrations" table, so re-running
+  # this on container restart is a no-op for already-applied migrations. The
+  # CLI exits non-zero only on real failures (e.g. unreachable DB or a broken
+  # migration), which must still abort startup.
   node node_modules/typeorm/cli.js migration:run -d dist/data-source.js
+  echo "[entrypoint] migrations up to date"
 fi
 
 if [ "${1:-}" = "node-main" ]; then

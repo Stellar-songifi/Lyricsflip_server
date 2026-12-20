@@ -100,4 +100,49 @@ describe('Referral reward persistence', () => {
     await service.awardEligibleReferrals();
     expect(await awards()).toEqual([]);
   });
+
+  it('reuses the same referral fixture identifiers across consecutive runs and preserves migration bookkeeping', async () => {
+    const fixedReferrerId = '00000000-0000-4000-8000-000000000001';
+    const fixedReferredId = '00000000-0000-4000-8000-000000000002';
+
+    const seedFixture = async () => {
+      await runner.query('TRUNCATE users CASCADE');
+      await runner.query(
+        'INSERT INTO users (id, "referredBy") VALUES ($1, NULL), ($2, $1)',
+        [fixedReferrerId, fixedReferredId],
+      );
+      referrerId = fixedReferrerId;
+      referredId = fixedReferredId;
+    };
+
+    const runFixture = async () => {
+      await seedFixture();
+      await runner.query(
+        'UPDATE users SET "emailVerifiedAt" = now() WHERE id = $1',
+        [fixedReferredId],
+      );
+      for (let lyric = 1; lyric <= 10; lyric++) await play(lyric);
+      await service.awardEligibleReferrals();
+      return awards();
+    };
+
+    const migrationsBefore = await runner.query(
+      'SELECT name FROM migrations ORDER BY name',
+    );
+
+    const firstRun = await runFixture();
+    expect(firstRun).toEqual([
+      { referredId: fixedReferredId, referrerId: fixedReferrerId },
+    ]);
+
+    const secondRun = await runFixture();
+    expect(secondRun).toEqual([
+      { referredId: fixedReferredId, referrerId: fixedReferrerId },
+    ]);
+
+    const migrationsAfter = await runner.query(
+      'SELECT name FROM migrations ORDER BY name',
+    );
+    expect(migrationsAfter).toEqual(migrationsBefore);
+  });
 });

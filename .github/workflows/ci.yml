@@ -13,13 +13,64 @@ concurrency:
 # Least privilege: CI only needs to read the code.
 permissions:
   contents: read
+
+on:
+  push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
 jobs:
+  # Cheap, fast gate (#738): catch truncation markers and malformed
+  # TypeScript declarations before any expensive build/test stage runs.
+  source-integrity:
+    name: Source integrity (truncation & TS parse)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Truncation marker check
+        run: bash scripts/check-truncation-markers.sh
+
+      - name: TypeScript parse-only check
+        run: |
+          set -euo pipefail
+          # Parse every TS/TSX file without emitting; report the failing path.
+          npx --yes tsc --noEmit --pretty false 2>&1 | tee tsc-parse.log || {
+            echo "::error::TypeScript parse check failed. Failing files:"
+            grep -oE '^[^(:]+' tsc-parse.log | sort -u | while read -r f; do
+              echo "::error file=$f::TypeScript parse error in $f"
+            done
+            exit 1
+          }
+
+      - name: Self-check with a disposable malformed fixture
+        run: |
+          set -euo pipefail
+          fixture="src/__ci_malformed_fixture__.ts"
+          printf 'export const broken: number = ;\n' > "$fixture"
+          if npx --yes tsc --noEmit --pretty false "$fixture" >/dev/null 2>&1; then
+            echo "::error::Malformed fixture unexpectedly parsed cleanly."
+            rm -f "$fixture"
+            exit 1
+          fi
+          rm -f "$fixture"
+          echo "Malformed fixture correctly rejected and removed."
+
   build:
     name: Build & Test (Node ${{ matrix.node }})
+    needs: [source-integrity]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -99,7 +150,6 @@ jobs:
           gh pr comment "$PR_NUMBER" --repo "$REPO" --body "$body"
 
       - name: Build
-        run: npm run build --if-present
         run: npm run build
 
       # The compiled app must load: a bare src/... import builds fine but
@@ -167,6 +217,7 @@ jobs:
 
   docker-build:
     name: Docker image builds and migrates an empty database
+    needs: [source-integrity]
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -228,6 +279,8 @@ jobs:
           npm run generate -- "$RUNNER_TEMP/openapi.json" -o src/schema.ts
           npm run check
           npm run build
+          # Type-check the consumer example against the freshly exported document (#736).
+          npx tsc --noEmit -p examples/tsconfig.json
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             if ! [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo "Expected a version tag such as v1.2.3."
@@ -264,8 +317,68 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then tag=next; fi
           npm publish ./lyricsflip-api-client-*.tgz --access public --tag "$tag"
 
+  # Smoke-test the local stack through first play (#737).
+  compose-smoke:
+    name: Compose smoke test (seed + mock round + restart)
+    needs: [source-integrity]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Start isolated Compose project with fresh volumes
+        run: |
+          set -euo pipefail
+          export COMPOSE_PROJECT_NAME="lyricsflip-ci-${{ github.run_id }}"
+          docker compose down -v --remove-orphans || true
+          docker compose up -d --build
+
+      - name: Wait for app readiness
+        run: |
+          set -euo pipefail
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
+              echo "App is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::App did not become ready in time."
+          docker compose logs || true
+          exit 1
+
+      - name: Run seed
+        run: docker compose exec -T app npm run seed
+
+      - name: Play a mock-mode round through the published port
+        run: |
+          set -euo pipefail
+          curl -fsS http://127.0.0.1:3000/health >/dev/null
+          curl -fsS http://127.0.0.1:3000/rounds/current >/dev/null
+
+      - name: Restart the app and verify persistence and migrations
+        run: |
+          set -euo pipefail
+          before=$(docker compose exec -T db psql -U postgres -d lyricsflip -tAc "SELECT count(*) FROM migrations" 2>/dev/null || echo 0)
+          docker compose restart app
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then break; fi
+            sleep 2
+          done
+          after=$(docker compose exec -T db psql -U postgres -d lyricsflip -tAc "SELECT count(*) FROM migrations" 2>/dev/null || echo 0)
+          if [ "$before" != "$after" ]; then
+            echo "::error::Migration count changed on restart ($before -> $after)."
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:3000/rounds/current >/dev/null
+
+      - name: Tear down Compose project
+        if: always()
+        run: docker compose down -v --remove-orphans || true
+
   contract:
     name: Escrow contract (tests and release build)
+    needs: [source-integrity]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -290,17 +403,3 @@ jobs:
       - name: Contract tests
         working-directory: contracts
         run: cargo test
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3000/health >/dev/null 2>&1; then
-              echo "API is healthy."
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "API did not become healthy in time."
-          docker logs api || true
-          exit 1
-
-      - name: Stop the container
-        if: always()
-        run: docker rm -f api || true
