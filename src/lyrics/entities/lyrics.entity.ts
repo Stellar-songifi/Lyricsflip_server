@@ -71,6 +71,15 @@ export class Lyrics {
   @Column({ type: "int", default: 0 })
   timesUsed: number
 
+  // Why the lyric is inactive (R4-081): "source_withdrawal" when it went with
+  // a source-wide takedown, "removed" when an editor removed it on its own.
+  // Null while active.
+  @Column({ type: "varchar", length: 32, nullable: true })
+  deactivationReason: string | null
+
+  @Column({ type: "timestamptz", nullable: true })
+  deactivatedAt: Date | null
+
   // Where the lyric came from, so everything from one source can be found
   // and deactivated in one action if its rights holder objects. Free text,
   // stored trimmed and lower-cased so "Genius" and "genius " match.

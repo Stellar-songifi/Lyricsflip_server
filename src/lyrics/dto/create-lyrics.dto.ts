@@ -13,6 +13,7 @@ import {
   MaxLength,
   MinLength,
 } from 'class-validator';
+import { MaxGraphemes } from '../snippet.util';
 import { Transform } from 'class-transformer';
 import { Genre } from '../entities/lyrics.entity';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
@@ -57,7 +58,7 @@ export class CreateLyricDto {
   @ValidateIf((o) => o.lyricSnippet !== undefined || !o.content)
   @IsString()
   @MinLength(1)
-  @MaxLength(150)
+  @MaxGraphemes(150)
   @Transform(({ value }) =>
     typeof value === 'string' ? value.trim() : value,
   )

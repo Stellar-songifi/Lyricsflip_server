@@ -129,11 +129,12 @@ export class LyricsController {
     const normalizedDecade = query.decade
       ? normalizeDecade(query.decade)
       : undefined;
-    const lyric = await this.lyricsService.getRandomLyrics(
+    const lyrics = await this.lyricsService.getRandomLyrics(
+      query.count ?? 1,
       query.genre,
       normalizedDecade,
     );
-    return forCaller(lyric, user);
+    return lyrics.map((lyric) => forCaller(lyric, user));
   }
 
   /**
@@ -149,7 +150,7 @@ export class LyricsController {
     @Param('genre') genre: string,
     @GetUser() user: User,
   ) {
-    const lyrics = await this.lyricsService.getLyricsByCategory(genre);
+    const lyrics = await this.lyricsService.getLyricsByCategory('genre', genre);
     return lyrics.map((lyric) => forCaller(lyric, user));
   }
 
@@ -172,8 +173,10 @@ export class LyricsController {
     @GetUser() user: User,
   ) {
     const normalizedDecade = normalizeDecade(decade);
+    // Previously passed the decade as a genre, so every request 400'd.
     const lyrics = await this.lyricsService.getLyricsByCategory(
-      normalizedDecade,
+      'decade',
+      normalizedDecade ?? decade,
     );
     return lyrics.map((lyric) => forCaller(lyric, user));
   }
