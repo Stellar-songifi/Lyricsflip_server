@@ -6,6 +6,11 @@ import { MockTokenService } from './mock-token.service';
 import { User } from '../../users/entities/user.entity';
 import { EscrowContext, SettlementStatus } from '../interfaces/token.interface';
 import { toStroops } from '../../stellar/amount.util';
+import {
+  ESCROW_SCENARIO_VECTORS,
+  EscrowScenarioVector,
+  normalizeDeltas,
+} from '../fixtures/escrow-scenario.vectors';
 
 const PLAYER_A = '123e4567-e89b-12d3-a456-426614174000';
 const PLAYER_B = '223e4567-e89b-12d3-a456-426614174001';
@@ -519,5 +524,79 @@ describe('MockTokenService', () => {
       expect(store.balances.get(PLAYER_A)).toBe(toStroops('100'));
       expect(store.balances.get(PLAYER_B)).toBe(toStroops('100'));
     });
+  });
+  describe('escrow lifecycle scenario vectors', () => {
+    /**
+     * Runs a shared scenario vector against mock storage and compares the
+     * normalized balance deltas with the contract expectations. Vectors with
+     * fees disabled must match exactly; any intentional divergence is declared
+     * explicitly on the vector via `expectedDifference`.
+     */
+    const runVector = async (vector: EscrowScenarioVector) => {
+      const balances = new Map<string, number>(
+        Object.entries(vector.initialBalances).map(([id, amount]) => [
+          id,
+          toStroops(amount),
+        ]),
+      );
+
+      runTransactions();
+      (mockEntityManager.findOne as jest.Mock).mockImplementation(
+        (_entity, options: { where: { id: string } }) =>
+          Promise.resolve({
+            ...baseUser,
+            id: options.where.id,
+            mockBalance: balances.get(options.where.id) ?? 0,
+          }),
+      );
+      (mockEntityManager.save as jest.Mock).mockImplementation(
+        (entity: { id: string; mockBalance: number }) => {
+          balances.set(entity.id, entity.mockBalance);
+          return Promise.resolve(entity);
+        },
+      );
+
+      const vectorContext: EscrowContext = {
+        sessionId: `vector-${vector.name}-${Math.random().toString(36).slice(2)}`,
+        playerAId: PLAYER_A,
+        playerBId: PLAYER_B,
+        stake: toStroops(vector.stake),
+      };
+
+      await service.openEscrow(vectorContext);
+      for (const playerId of vector.funding) {
+        await service.stakeTokens(playerId, vectorContext);
+      }
+
+      if (vector.outcome === 'win') {
+        await service.releaseToWinner(vector.winnerId!, vectorContext);
+      } else if (vector.outcome === 'draw') {
+        await service.refundEscrow(vectorContext);
+      }
+
+      const deltas: Record<string, number> = {};
+      for (const id of Object.keys(vector.initialBalances)) {
+        deltas[id] = (balances.get(id) ?? 0) - toStroops(vector.initialBalances[id]);
+      }
+
+      return normalizeDeltas(deltas);
+    };
+
+    it.each(ESCROW_SCENARIO_VECTORS.map((v) => [v.name, v] as const))(
+      'matches contract expectations for %s',
+      async (_name, vector) => {
+        expect(vector.feesEnabled).toBe(false);
+
+        const actual = await runVector(vector);
+
+        if (vector.expectedDifference) {
+          // Documented divergence: assert the explicit expectation instead of
+          // the contract deltas.
+          expect(actual).toEqual(vector.expectedDifference.actualDeltas);
+        } else {
+          expect(actual).toEqual(vector.expectedDeltas);
+        }
+      },
+    );
   });
 });

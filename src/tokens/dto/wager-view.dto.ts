@@ -85,4 +85,11 @@ export class WagerViewDto {
       'Freshness of optional ledger/contract enrichment. "fresh" means all enrichment lookups succeeded; "stale" means some enrichment data is cached/outdated; "unavailable" means a ledger/contract lookup failed, so null deadline/transaction fields indicate unavailable data rather than genuinely missing values.',
   })
   freshness: `${WagerFreshness}`;
+  @ApiProperty({
+    type: WagerAmountDto,
+    nullable: true,
+    description:
+      "The requesting caller's outstanding refund amount that has not yet been claimed. Null when the caller has no remaining claim (e.g. already claimed or no refund is due).",
+  })
+  remainingClaim: WagerAmountDto | null;
 }

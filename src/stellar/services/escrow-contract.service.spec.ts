@@ -362,6 +362,8 @@ describe('EscrowContractService', () => {
         fundedA: true,
         fundedB: false,
         status: PotStatus.FUNDED,
+        claimedA: false,
+        claimedB: false,
       });
     });
 
@@ -392,6 +394,97 @@ describe('EscrowContractService', () => {
 
       expect(await service.getPot(SESSION_ID)).toBeNull();
     });
+  });
+
+  describe('claim progress', () => {
+    const potWithClaims = (claimedA: boolean, claimedB: boolean) => ({
+      player_a: playerA,
+      player_b: playerB,
+      stake: 105000000n,
+      funded_a: true,
+      funded_b: true,
+      claimed_a: claimedA,
+      claimed_b: claimedB,
+      status: 'Refunded',
+    });
+
+    it('reports the full stake as remaining for both players before any claim', async () => {
+      rpc.readContract.mockResolvedValue(potWithClaims(false, false));
+
+      const viewA = await service.getPot(SESSION_ID, playerA);
+      const viewB = await service.getPot(SESSION_ID, playerB);
+
+      expect(viewA?.remainingClaim).toBe('105000000');
+      expect(viewB?.remainingClaim).toBe('105000000');
+    });
+
+    it('reports the remaining claim from each caller perspective after the first claim', async () => {
+      rpc.readContract.mockResolvedValue(potWithClaims(true, false));
+
+      const viewA = await service.getPot(SESSION_ID, playerA);
+      const viewB = await service.getPot(SESSION_ID, playerB);
+
+      expect(viewA?.remainingClaim).toBe('0');
+      expect(viewB?.remainingClaim).toBe('105000000');
+    });
+
+    it('reports no remaining claim once both participants have claimed', async () => {
+      rpc.readContract.mockResolvedValue(potWithClaims(true, true));
+
+      const viewA = await service.getPot(SESSION_ID, playerA);
+      const viewB = await service.getPot(SESSION_ID, playerB);
+
+      expect(viewA?.remainingClaim).toBe('0');
+      expect(viewB?.remainingClaim).toBe('0');
+    });
+  });
+
+  describe('contract interface drift', () => {
+    // Fixtures are generated from the Rust contract so that a renamed or
+    // removed field surfaces here instead of at response-decoding time.
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fixtures = require('../../../test/fixtures/escrow-contract-fixtures.json') as {
+      pots: Record<string, Record<string, unknown>>;
+      config: Record<string, unknown>;
+    };
+
+    it.each(Object.values(PotStatus))(
+      'round-trips the %s pot fixture with both players intact',
+      async (status) => {
+        const fixture = fixtures.pots[status];
+        expect(fixture).toBeDefined();
+        rpc.readContract.mockResolvedValue(fixture);
+
+        const pot = await service.getPot(SESSION_ID);
+
+        expect(pot).not.toBeNull();
+        expect(pot?.status).toBe(status);
+        expect(pot?.playerA).toBe(fixture.player_a);
+        expect(pot?.playerB).toBe(fixture.player_b);
+        expect(pot?.stake).toBe(String(fixture.stake));
+      },
+    );
+
+    it('decodes the configuration fixture', async () => {
+      rpc.readContract.mockResolvedValue(fixtures.config);
+
+      const decoded = await service.getConfig();
+
+      expect(decoded).toEqual(fixtures.config);
+    });
+
+    it.each(['player_a', 'player_b', 'stake', 'status'])(
+      'fails with the field name when %s is missing from the pot fixture',
+      async (field) => {
+        const fixture = { ...fixtures.pots[PotStatus.FUNDED] };
+        delete fixture[field];
+        rpc.readContract.mockResolvedValue(fixture);
+
+        await expect(service.getPot(SESSION_ID)).rejects.toThrow(
+          new RegExp(field),
+        );
+      },
+    );
   });
 
   describe('getTokenBalance', () => {

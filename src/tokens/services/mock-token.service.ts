@@ -57,6 +57,29 @@ import type { SettlementMode } from '../../stellar/stellar.config';
  * requested keys before issuing the queries, and every code path in this
  * service goes through them — never lock a wager before a user, and never lock
  * users in an arbitrary order.
+
+ * ## Settlement parity with the Soroban contract
+ *
+ * The shared scenario vectors (`src/tokens/scenarios/escrow-scenarios.ts`) are
+ * executed against both this backend and the Rust test harness. With fees
+ * disabled, the normalized balance deltas must match exactly:
+ *
+ * - **Win**: both players stake `S`; the winner's delta is `+S` (they get their
+ *   own stake back plus the loser's) and the loser's delta is `-S`.
+ * - **Draw**: both players stake `S`; each player's delta is `0` (stake returned
+ *   in full, no fee).
+ * - **One-sided funding**: only one player stakes `S`; `releaseToWinner` fails
+ *   with `BothMustStakeError` and `refundEscrow` returns `+S` to the single
+ *   staker and `0` to the other player.
+ *
+ * Documented divergences (each has an explicit expectation in the vectors):
+ *
+ * - **Fees**: the mock backend never charges a protocol fee, so fee-enabled
+ *   vectors expect a zero fee here and a non-zero fee on-chain.
+ * - **Refund of a settled pot**: the contract rejects a second refund; the mock
+ *   backend also rejects it (`PotSettledError`), so this matches.
+ * - **One-sided release**: the contract requires both stakes before release;
+ *   the mock backend mirrors this with `BothMustStakeError`.
  */
 @Injectable()
 export class MockTokenService implements ITokenService {
@@ -324,6 +347,8 @@ export class MockTokenService implements ITokenService {
             throw new PotSettledError();
           }
 
+          // One-sided funding is refunded to whichever players actually staked;
+          // each staker's normalized delta is +stake and non-stakers are 0.
           const refunds: string[] = [];
           if (wager.playerAStakeTxHash) refunds.push(context.playerAId);
           if (wager.playerBStakeTxHash) refunds.push(context.playerBId);
