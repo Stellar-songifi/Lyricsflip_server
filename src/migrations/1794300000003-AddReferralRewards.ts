@@ -18,10 +18,32 @@ export class AddReferralRewards1794300000003 implements MigrationInterface {
         "awardedAt" timestamptz NOT NULL DEFAULT now()
       );
       CREATE INDEX "IDX_referral_rewards_referrer" ON referral_rewards ("referrerId");
+      ALTER TABLE referral_rewards
+        ADD COLUMN "pendingEvaluation" boolean NOT NULL DEFAULT true,
+        ADD COLUMN "updatedAt" timestamptz NOT NULL DEFAULT now();
+      CREATE INDEX "IDX_referral_rewards_pending" ON referral_rewards ("pendingEvaluation", "updatedAt");
+      CREATE TABLE push_subscriptions (
+        "id" uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        "userId" uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        "deviceId" varchar(255) NOT NULL,
+        "endpoint" text NOT NULL,
+        "token" text,
+        "createdAt" timestamptz NOT NULL DEFAULT now(),
+        "updatedAt" timestamptz NOT NULL DEFAULT now(),
+        CONSTRAINT "UQ_push_subscriptions_device" UNIQUE ("deviceId")
+      );
+      CREATE INDEX "IDX_push_subscriptions_user" ON push_subscriptions ("userId");
     `);
   }
 
   async down(queryRunner: QueryRunner): Promise<void> {
-    await queryRunner.query('DROP TABLE referral_rewards, referral_rounds');
+    await queryRunner.query(`
+      DROP TABLE push_subscriptions;
+      DROP INDEX "IDX_referral_rewards_pending";
+      ALTER TABLE referral_rewards
+        DROP COLUMN "updatedAt",
+        DROP COLUMN "pendingEvaluation";
+      DROP TABLE referral_rewards, referral_rounds;
+    `);
   }
 }

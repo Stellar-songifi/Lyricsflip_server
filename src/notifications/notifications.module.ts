@@ -6,12 +6,14 @@ import { Notification } from './notification.entity';
 import { NotificationsController, NotificationsDevController } from './notifications.controller';
 import { NotificationsService } from './notifications.service';
 import { RealtimeModule } from '../realtime/realtime.module';
+import { PushModule } from '../push/push.module';
 
 @Module({
   imports: [
     EventEmitterModule.forRoot(),
     TypeOrmModule.forFeature([Notification]),
     RealtimeModule,
+    PushModule,
     ConditionalModule.registerWhen(
       NotificationsDevModule,
       (env) => env.NODE_ENV !== 'production',
