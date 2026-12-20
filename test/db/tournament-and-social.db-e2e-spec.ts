@@ -183,8 +183,8 @@ describe('Tournament and social flows', () => {
     await expect(social.acceptFriend(second, first)).rejects.toMatchObject(
       neutral,
     );
-    await expect(social.enqueue(first)).resolves.toEqual({ sessionId: null });
-    await expect(social.enqueue(second)).resolves.toEqual({ sessionId: null });
+    await expect(social.enqueue(first)).resolves.toMatchObject({ sessionId: null });
+    await expect(social.enqueue(second)).resolves.toMatchObject({ sessionId: null });
     const { sessionId } = await social.enqueue(third);
     expect(sessionId).toBeTruthy();
     const match = await db.getRepository(GameSession).findOneOrFail({
@@ -193,7 +193,69 @@ describe('Tournament and social flows', () => {
     });
     expect(match.player.id).toBe(first);
     expect(match.playerTwoId).toBe(third);
-    await expect(social.enqueue(second)).resolves.toEqual({ sessionId: null });
+    await expect(social.enqueue(second)).resolves.toMatchObject({ sessionId: null });
+  });
+
+  it('reports a fixed queue deadline and purges a lone entry without new joins (R4-067)', async () => {
+    const lone = players[6];
+    const first = await social.enqueue(lone);
+    expect(first.sessionId).toBeNull();
+    expect(first.expiresAt).toBeTruthy();
+    const again = await social.enqueue(lone);
+    expect(again.expiresAt).toBe(first.expiresAt);
+    await expect(social.queueStatus(lone)).resolves.toEqual({
+      queued: true,
+      expiresAt: first.expiresAt,
+    });
+
+    await db.query(
+      `UPDATE quick_match_queue SET "joinedAt" = now() - interval '6 minutes' WHERE "userId" = $1`,
+      [lone],
+    );
+    await social.purgeExpiredQueue();
+    const rows = await db.query(
+      'SELECT 1 FROM quick_match_queue WHERE "userId" = $1',
+      [lone],
+    );
+    expect(rows).toHaveLength(0);
+    await expect(social.queueStatus(lone)).resolves.toEqual({
+      queued: false,
+      expiresAt: null,
+    });
+  });
+
+  it('filters friendships by direction and pages equal-time rows exactly once (R4-068)', async () => {
+    const me = players[7];
+    const others = players.slice(3, 7);
+    await db.query('DELETE FROM friendships WHERE $1 IN ("firstId", "secondId")', [me]);
+    for (const [i, other] of others.entries()) {
+      const [firstId, secondId] = me < other ? [me, other] : [other, me];
+      await db.query(
+        `INSERT INTO friendships ("firstId", "secondId", "requesterId", status, "createdAt")
+         VALUES ($1, $2, $3, $4, '2026-01-01T00:00:00.123456Z')`,
+        [firstId, secondId, i < 3 ? other : me, i === 2 ? 'accepted' : 'pending'],
+      );
+    }
+
+    const incoming = await social.listFriends(me, {
+      status: 'pending',
+      direction: 'incoming',
+    });
+    expect(incoming.items.map((r) => r.id).sort()).toEqual(
+      others.slice(0, 2).sort(),
+    );
+    expect(incoming.items.every((r) => r.incoming && r.status === 'pending')).toBe(true);
+
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await social.listFriends(me, { limit: 1, cursor });
+      seen.push(...page.items.map((r) => r.id));
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
+    expect(seen).toHaveLength(others.length);
+    expect(new Set(seen).size).toBe(others.length);
+    expect([...seen].sort()).toEqual([...others].sort());
   });
 
   it('reuses identical tournament fixture identifiers across consecutive runs and preserves migration bookkeeping', async () => {

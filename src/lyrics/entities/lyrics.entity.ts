@@ -90,6 +90,13 @@ export class Lyrics {
   @Column({ type: "varchar", length: 500, nullable: true })
   sourceUrl: string | null
 
+  // Normalised artist + title (R4-079, see catalog-key.ts). The import
+  // matches on this, so re-running a file updates rows instead of adding
+  // copies. Set by LyricsService on every create, update and import.
+  @Column({ type: "varchar", length: 400, nullable: true })
+  @Index("IDX_lyrics_catalog_key")
+  catalogKey: string | null
+
   // Licence or agreement the snippet is used under, e.g. "fair-use-quote" or
   // a contract reference.
   @Column({ type: "varchar", length: 100, nullable: true })
