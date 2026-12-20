@@ -487,6 +487,8 @@ export class GameLogicService {
         }
       });
 
+      await this.invalidateStatsCacheAfterCommit(userId);
+
       this.emitRoundEnded(round, {
         isCorrect: false,
         points: 0,
@@ -638,6 +640,8 @@ export class GameLogicService {
       },
     );
 
+    await this.invalidateStatsCacheAfterCommit(userId);
+
     const scored: GuessResult = {
       ...result,
       points: score.points,
@@ -747,6 +751,54 @@ export class GameLogicService {
         breakdown.closedAt,
       ],
     );
+
+    // Carry the round's unique id into history persistence so the history row
+    // and the scored round share one idempotency key. A repeated result for
+    // the same round is ignored rather than double-counted.
+    await manager.query(
+      `INSERT INTO game_history
+         (user_id, lyric_id, round_id, is_correct, points, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6)
+       ON CONFLICT (round_id) DO NOTHING`,
+      [
+        breakdown.userId,
+        await this.resolveLyricIdForRound(manager, breakdown.roundId),
+        breakdown.roundId,
+        breakdown.isCorrect,
+        breakdown.points,
+        breakdown.closedAt,
+      ],
+    );
+  }
+
+  /** Resolves the lyric id belonging to a round, for history persistence. */
+  private async resolveLyricIdForRound(
+    manager: EntityManager,
+    roundId: string,
+  ): Promise<number | null> {
+    const rows = await manager.query(
+      `SELECT lyric_id FROM game_rounds WHERE id = $1 LIMIT 1`,
+      [roundId],
+    );
+    const row = Array.isArray(rows) ? rows[0] : undefined;
+    return row ? Number(row.lyric_id) : null;
+  }
+
+  /**
+   * Invalidates the cached user statistics after a round result has been
+   * committed. Called only once the transaction has succeeded so a rolled-back
+   * result never evicts a warm cache entry.
+   */
+  private async invalidateStatsCacheAfterCommit(userId: string): Promise<void> {
+    try {
+      this.events.emit('user.stats.invalidate', { userId });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.error(
+        `Failed to invalidate stats cache for ${userId}: ${message}`,
+        error instanceof Error ? error.stack : undefined,
+      );
+    }
   }
 
   /**
@@ -1322,6 +1374,8 @@ export class GameLogicService {
       answerWindowSeconds: round.answerWindowSeconds,
     };
     this.events.emit(RealtimeEvent.ROUND_STARTED, payload);
+  }
+
   /** Emits a realtime event, isolating downstream delivery failures. */
   private safeEmit(event: RealtimeEvent, payload: unknown): void {
     try {

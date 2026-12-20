@@ -102,7 +102,6 @@ export class PushService {
   private readonly maxConcurrency: number;
   private readonly deliveryTimeoutMs: number;
 
-  protected now(): Date {
   /** Controllable clock used for quiet-hours evaluation. */
   protected now(): Date {
     return new Date();
@@ -216,6 +215,7 @@ export class PushService {
     }
 
     const subs = await this.getSubscriptionsForUser(userId);
+    const timezone =
       preferences?.quietHours?.timezone ??
       preferences?.timezone ??
       subs.find((s) => s.timezone)?.timezone;

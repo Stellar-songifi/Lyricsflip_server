@@ -71,6 +71,10 @@ export class GameRound {
    * Persisted score breakdown for the finished round, keyed by round and
    * player. Written once when the round closes so a reconnecting player can
    * recover the exact result (including timeouts) without another attempt.
+   *
+   * `id` plus `result` form the unique round reference carried into history
+   * persistence and achievement replay, so a committed result is applied at
+   * most once.
    */
   @Column({ type: 'jsonb', nullable: true })
   result: GameRoundResult | null;
@@ -83,6 +87,11 @@ export class GameRound {
 export interface GameRoundResult {
   /** Player the result belongs to (mirrors `GameRound.userId`). */
   userId: string;
+  /**
+   * Unique reference for the committed round (mirrors `GameRound.id`). Used to
+   * deduplicate history persistence and achievement replay.
+   */
+  roundId?: string;
   /** Total points awarded for the round. */
   points: number;
   /** Portion of `points` earned from answering quickly. */

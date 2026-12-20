@@ -14,6 +14,10 @@ export class CreateGameHistoryDto {
   @IsOptional()
   gameSessionId?: string;
 
+  @IsUUID()
+  @IsOptional()
+  roundId?: string;
+
   @IsEnum(GuessType)
   @IsNotEmpty()
   guessType: GuessType;

@@ -233,4 +233,48 @@ describe('Referral reward persistence', () => {
     );
     expect(elapsedMs).toBeLessThan(5000);
   });
+
+  it('counts repeated wins on one song as a single distinct qualifying lyric', async () => {
+    await verify();
+    const repeatedRoundId = randomUUID();
+    await play(1, 2000, repeatedRoundId);
+    await play(1, 2000, repeatedRoundId);
+    await play(1, 2000, repeatedRoundId);
+
+    const progress = await service.getProgress(referredId);
+    expect(progress.distinctQualifyingLyrics).toBe(1);
+    expect(progress.requiredDistinctLyrics).toBe(10);
+    expect(progress.state).toBe('pending');
+    expect(progress.emailVerified).toBe(true);
+  });
+
+  it('reports pending progress with verification state before eligibility', async () => {
+    await play(1);
+    await play(2);
+
+    const progress = await service.getProgress(referredId);
+    expect(progress.state).toBe('pending');
+    expect(progress.emailVerified).toBe(false);
+    expect(progress.distinctQualifyingLyrics).toBe(2);
+    expect(progress.requiredDistinctLyrics).toBe(10);
+    expect(progress.awarded).toBe(false);
+  });
+
+  it('changes a verified eligible fixture to awarded after reconciliation', async () => {
+    await verify();
+    for (let lyric = 1; lyric <= 10; lyric++) await play(lyric);
+
+    const before = await service.getProgress(referredId);
+    expect(before.state).toBe('pending');
+    expect(before.emailVerified).toBe(true);
+    expect(before.distinctQualifyingLyrics).toBe(10);
+
+    await service.awardEligibleReferrals();
+
+    const after = await service.getProgress(referredId);
+    expect(after.state).toBe('awarded');
+    expect(after.awarded).toBe(true);
+    expect(after.emailVerified).toBe(true);
+    expect(await awards()).toEqual([{ referredId, referrerId }]);
+  });
 });
