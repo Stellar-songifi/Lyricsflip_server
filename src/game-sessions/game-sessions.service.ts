@@ -694,6 +694,88 @@ export class GameSessionsService {
   }
 
   /**
+   * R4-063: the player's actionable invitations only: sessions where they
+   * are player two, still waiting, and not past INVITATION_TTL_MINUTES.
+   * Declined invitations are abandoned and accepted ones are in progress, so
+   * both drop out on the next read. Newest first, ordered by
+   * (createdAt, id) with a keyset cursor; served by
+   * IDX_game_sessions_invitation_inbox.
+   */
+  async invitationInbox(
+    user: User,
+    query: { limit?: number | string; cursor?: string } = {},
+  ): Promise<{
+    items: Array<{
+      id: string;
+      mode: string;
+      category: string;
+      createdAt: string;
+      expiresAt: string;
+      inviter: { id: string; username: string };
+    }>;
+    nextCursor: string | null;
+  }> {
+    const requested = Number(query.limit ?? 20);
+    const limit = Number.isFinite(requested)
+      ? Math.min(Math.max(Math.trunc(requested), 1), 50)
+      : 20;
+    const params: unknown[] = [
+      user.id,
+      GameSessionStatus.WAITING_FOR_PLAYER,
+      Math.round(this.invitationTtlMs / 1000),
+    ];
+    let cursorClause = '';
+    if (query.cursor) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(Buffer.from(query.cursor, 'base64url').toString('utf8'));
+      } catch {
+        parsed = null;
+      }
+      if (
+        !Array.isArray(parsed) ||
+        typeof parsed[0] !== 'string' ||
+        Number.isNaN(Date.parse(parsed[0])) ||
+        typeof parsed[1] !== 'string' ||
+        !/^[0-9a-f-]{36}$/i.test(parsed[1])
+      ) {
+        throw new BadRequestException('Invalid cursor');
+      }
+      params.push(parsed[0], parsed[1]);
+      cursorClause = `AND (s."createdAt", s.id) < ($4::timestamptz, $5::uuid)`;
+    }
+    params.push(limit + 1);
+    const rows = await this.gameSessionRepository.query(
+      `SELECT s.id, s.mode, s.category, s."createdAt"::text AS "createdAt",
+              s."createdAt" + make_interval(secs => $3) AS "expiresAt",
+              p.id AS "inviterId", p.username AS "inviterUsername"
+       FROM game_sessions s JOIN users p ON p.id = s."playerId"
+       WHERE s."playerTwoId" = $1 AND s.status = $2
+         AND s."createdAt" > now() - make_interval(secs => $3)
+         ${cursorClause}
+       ORDER BY s."createdAt" DESC, s.id DESC
+       LIMIT $${params.length}`,
+      params,
+    );
+    const page = rows.slice(0, limit);
+    const last = page[page.length - 1];
+    return {
+      items: page.map((row: any) => ({
+        id: row.id,
+        mode: row.mode,
+        category: row.category,
+        createdAt: row.createdAt,
+        expiresAt: new Date(row.expiresAt).toISOString(),
+        inviter: { id: row.inviterId, username: row.inviterUsername },
+      })),
+      nextCursor:
+        rows.length > limit && last
+          ? Buffer.from(JSON.stringify([last.createdAt, last.id])).toString('base64url')
+          : null,
+    };
+  }
+
+  /**
    * Loads a session. When `user` is given, it must be one of the session's
    * players or an admin; internal callers that have already decided who may
    * act omit it.

@@ -89,6 +89,17 @@ export class GameSessionsController {
     return this.gameSessionsService.getRecentGames(user.id, limit, offset);
   }
 
+  @Get('invitations')
+  @ApiOperation({
+    summary: 'Pending invitations addressed to you, newest first (R4-063)',
+  })
+  invitations(
+    @GetUser() user: User,
+    @Query() query: { limit?: string; cursor?: string },
+  ) {
+    return this.gameSessionsService.invitationInbox(user, query);
+  }
+
   @Get(':id/wager')
   @ApiOperation({ summary: 'Get a session wager as a participant or admin' })
   @ApiResponse({ status: 200, type: WagerViewDto })

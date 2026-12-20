@@ -32,7 +32,29 @@ export const QUICK_MATCH_TTL_SECONDS = 300;
  * R4-065: how long a finished pairing stays answerable for a retried enqueue
  * with the same operation id.
  */
-export const PAIRING_RETENTION_SECONDS = 120;
+export const PAIRING_RETENTION_SECONDS = 600;
+
+/**
+ * R4-064: what GET matchmaking/queue reports. `matched` and `expired` are
+ * remembered for PAIRING_RETENTION_SECONDS so a reconnecting client still
+ * learns what happened while it was away.
+ */
+export type QueueState = 'idle' | 'waiting' | 'matched' | 'expired';
+
+/** R4-066: optional quick-match catalogue, null meaning "any". */
+export function parseQueueCategory(value: unknown): GameCategory | null {
+  if (value === undefined || value === null || value === '') return null;
+  const needle = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  const match = Object.values(GameCategory).find(
+    (c) => c.toLowerCase() === needle,
+  );
+  if (!match) {
+    throw new BadRequestException(
+      `category must be one of: ${Object.values(GameCategory).join(', ')}`,
+    );
+  }
+  return match;
+}
 
 const OPERATION_ID_RE = /^[A-Za-z0-9._:-]{1,64}$/;
 
@@ -222,8 +244,10 @@ export class SocialService {
   async enqueue(
     userId: string,
     operationId?: string,
+    category?: string | null,
   ): Promise<{ sessionId: string | null; expiresAt: string | null }> {
     operationId = parseOperationId(operationId);
+    const wanted = parseQueueCategory(category);
     let expiresAt: string | null = null;
     let replayed: string | null = null;
     const paired = await this.db.transaction(async (manager) => {
@@ -237,7 +261,7 @@ export class SocialService {
       if (operationId) {
         const [previous] = await manager.query<Array<{ sessionId: string }>>(
           `SELECT "sessionId" FROM quick_match_pairings
-           WHERE "userId" = $1 AND "operationId" = $2
+           WHERE "userId" = $1 AND "operationId" = $2 AND "sessionId" IS NOT NULL
              AND "pairedAt" >= now() - make_interval(secs => $3)`,
           [userId, operationId, PAIRING_RETENTION_SECONDS],
         );
@@ -249,24 +273,37 @@ export class SocialService {
       // A repeat join keeps the original joinedAt, so the deadline reported
       // while waiting never moves (R4-067).
       const [entry] = await manager.query<Array<{ expiresAt: Date }>>(
-        `INSERT INTO quick_match_queue ("userId", "operationId") VALUES ($1, $3)
-         ON CONFLICT ("userId") DO UPDATE SET "operationId" =
-           COALESCE(EXCLUDED."operationId", quick_match_queue."operationId")
+        `INSERT INTO quick_match_queue ("userId", "operationId", category)
+         VALUES ($1, $3, $4)
+         ON CONFLICT ("userId") DO UPDATE SET
+           "operationId" = COALESCE(EXCLUDED."operationId", quick_match_queue."operationId"),
+           category = EXCLUDED.category
          RETURNING "joinedAt" + make_interval(secs => $2) AS "expiresAt"`,
-        [userId, QUICK_MATCH_TTL_SECONDS, operationId ?? null],
+        [userId, QUICK_MATCH_TTL_SECONDS, operationId ?? null, wanted],
       );
       expiresAt = new Date(entry.expiresAt).toISOString();
-      const candidates = await manager.query<Array<{ userId: string }>>(
-        `SELECT q."userId" FROM quick_match_queue q
+      // R4-066: earliest compatible entry (same category, or either side
+      // open to any). Incompatible entries are skipped, not removed, so they
+      // keep their place in line.
+      const candidates = await manager.query<
+        Array<{ userId: string; category: string | null }>
+      >(
+        `SELECT q."userId", q.category FROM quick_match_queue q
          JOIN users u ON u.id = q."userId" AND u."isActive"
-         WHERE q."userId" <> $1 AND NOT EXISTS (
+         WHERE q."userId" <> $1
+           AND ($2::varchar IS NULL OR q.category IS NULL OR q.category = $2)
+           AND NOT EXISTS (
            SELECT 1 FROM user_blocks b
            WHERE (b."blockerId" = $1 AND b."blockedId" = q."userId")
               OR (b."blockerId" = q."userId" AND b."blockedId" = $1)
          ) ORDER BY q."joinedAt", q."userId" LIMIT 1`,
-        [userId],
+        [userId, wanted],
       );
       const candidate = candidates[0]?.userId;
+      const sessionCategory =
+        wanted ??
+        (candidates[0]?.category as GameCategory | null) ??
+        GameCategory.POP;
       if (!candidate) return null;
       await lockPlayerPair(manager, candidate, userId);
       if (await arePlayersBlocked(manager, candidate, userId)) return null;
@@ -277,18 +314,18 @@ export class SocialService {
           player: { id: candidate },
           playerTwoId: userId,
           mode: GameMode.MULTIPLAYER,
-          category: GameCategory.POP,
+          category: sessionCategory,
           status: GameSessionStatus.WAITING_FOR_PLAYER,
         }),
       );
       // R4-065: remember the pairing per player and operation, so either
       // side retrying the call that paired them gets this session back.
       await manager.query(
-        `INSERT INTO quick_match_pairings ("userId", "operationId", "sessionId")
-         SELECT q."userId", q."operationId", $3 FROM quick_match_queue q
+        `INSERT INTO quick_match_pairings ("userId", "operationId", "sessionId", outcome)
+         SELECT q."userId", q."operationId", $3, 'matched' FROM quick_match_queue q
          WHERE q."userId" IN ($1, $2)
          ON CONFLICT ("userId") DO UPDATE SET "operationId" = EXCLUDED."operationId",
-           "sessionId" = EXCLUDED."sessionId", "pairedAt" = now()`,
+           "sessionId" = EXCLUDED."sessionId", outcome = 'matched', "pairedAt" = now()`,
         [userId, candidate, session.id],
       );
       await manager.query(
@@ -305,19 +342,48 @@ export class SocialService {
     };
   }
 
-  /** Whether the player is waiting, and until when (R4-067). */
-  async queueStatus(
-    userId: string,
-  ): Promise<{ queued: boolean; expiresAt: string | null }> {
+  /**
+   * Where the player stands in quick match (R4-067 / R4-064): waiting (with
+   * its deadline), matched (with the session, for a client that missed
+   * match.found while disconnected), expired, or idle. Read-only: polling
+   * never creates or refreshes a queue entry.
+   */
+  async queueStatus(userId: string): Promise<{
+    state: QueueState;
+    queued: boolean;
+    sessionId: string | null;
+    expiresAt: string | null;
+  }> {
     const [entry] = await this.db.query<Array<{ expiresAt: Date }>>(
       `SELECT "joinedAt" + make_interval(secs => $2) AS "expiresAt"
        FROM quick_match_queue
        WHERE "userId" = $1 AND "joinedAt" >= now() - make_interval(secs => $2)`,
       [userId, QUICK_MATCH_TTL_SECONDS],
     );
-    return entry
-      ? { queued: true, expiresAt: new Date(entry.expiresAt).toISOString() }
-      : { queued: false, expiresAt: null };
+    if (entry) {
+      return {
+        state: 'waiting',
+        queued: true,
+        sessionId: null,
+        expiresAt: new Date(entry.expiresAt).toISOString(),
+      };
+    }
+    const [outcome] = await this.db.query<
+      Array<{ outcome: 'matched' | 'expired'; sessionId: string | null }>
+    >(
+      `SELECT outcome, "sessionId" FROM quick_match_pairings
+       WHERE "userId" = $1 AND "pairedAt" >= now() - make_interval(secs => $2)`,
+      [userId, PAIRING_RETENTION_SECONDS],
+    );
+    if (outcome) {
+      return {
+        state: outcome.outcome,
+        queued: false,
+        sessionId: outcome.sessionId,
+        expiresAt: null,
+      };
+    }
+    return { state: 'idle', queued: false, sessionId: null, expiresAt: null };
   }
 
   /**
@@ -336,9 +402,18 @@ export class SocialService {
   }
 
   private async deleteExpiredEntries(manager: EntityManager): Promise<void> {
+    // R4-064: leave an "expired" marker so a reconnecting client can tell
+    // its entry ran out instead of seeing a bare idle state.
     await manager.query(
-      `DELETE FROM quick_match_queue
-       WHERE "joinedAt" < now() - make_interval(secs => $1)`,
+      `WITH gone AS (
+         DELETE FROM quick_match_queue
+         WHERE "joinedAt" < now() - make_interval(secs => $1)
+         RETURNING "userId", "operationId"
+       )
+       INSERT INTO quick_match_pairings ("userId", "operationId", "sessionId", outcome)
+       SELECT "userId", "operationId", NULL, 'expired' FROM gone
+       ON CONFLICT ("userId") DO UPDATE SET "operationId" = EXCLUDED."operationId",
+         "sessionId" = NULL, outcome = 'expired', "pairedAt" = now()`,
       [QUICK_MATCH_TTL_SECONDS],
     );
     await manager.query(
