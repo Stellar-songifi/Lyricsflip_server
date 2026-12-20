@@ -58,9 +58,9 @@ import { PasswordResetToken } from '../auth/entities/password-reset-token.entity
 import { Notification } from '../notifications/entities/notification.entity';
 import { AuditLog } from '../audit/entities/audit-log.entity';
 import { DeleteAccountDto } from './dto/delete-account.dto';
-import { StellarAuthService } from '../auth/services/stellar-auth.service';
 import { StellarAuthService } from '../auth/stellar-auth.service';
 import { isVerifiedEmailRequired } from '../auth/verified-email.util';
+import { cacheConfig } from '../config/cache.config';
 
 /** Public profiles are cached briefly; they change only after a match. */
 const PUBLIC_PROFILE_CACHE_TTL_MS = 60_000;
@@ -68,13 +68,30 @@ const PUBLIC_PROFILE_CACHE_TTL_MS = 60_000;
 /** Symbol of the staking token; the balance is never XLM. */
 const TOKEN_SYMBOL = 'LYRIC';
 export type LeaderboardPeriod = 'weekly' | 'monthly' | 'all';
+export type LeaderboardSort = 'xp' | 'level' | 'username';
+export type LeaderboardOrder = 'ASC' | 'DESC';
 
 const LEADERBOARD_PERIODS: LeaderboardPeriod[] = ['weekly', 'monthly', 'all'];
+const LEADERBOARD_SORTS: LeaderboardSort[] = ['xp', 'level', 'username'];
+const LEADERBOARD_ORDERS: LeaderboardOrder[] = ['ASC', 'DESC'];
+
+// SQL column each supported sort ranks by. `xp` is replaced by the period
+// aggregate on weekly and monthly boards.
+const LEADERBOARD_SORT_COLUMNS: Record<LeaderboardSort, string> = {
+  xp: 'users.xp',
+  level: 'users.level',
+  username: 'users.username',
+};
 
 export interface LeaderboardOptions {
   limit?: number;
   offset?: number;
+  sort?: LeaderboardSort;
+  order?: LeaderboardOrder;
   period?: LeaderboardPeriod;
+  genre?: string;
+  includeAdmins?: boolean | string;
+  userId?: string;
 }
 
 @Injectable()
@@ -842,12 +859,20 @@ export class UsersService {
   }
 
   /**
-   * Leaderboard page. Ranks are computed with competition ranking
-   * (`RANK() OVER (ORDER BY xp DESC)`) so tied users share the same rank,
+   * Leaderboard page: `{ data, meta }`, plus `myRank` when a user id is
+   * given. Ranks are computed with competition ranking
+   * (`RANK() OVER (ORDER BY <score>)`) so tied users share the same rank,
    * matching the rank reported by `getMyRank`.
    *
-   * Accepts either an options object (`{ limit, offset, period }`) or the
-   * legacy positional `(limit, offset, period)` arguments.
+   * Period boards rank XP earned inside the window: weekly boards from the
+   * start of the current UTC week (Monday 00:00) and monthly boards from the
+   * first day of the current UTC month, aggregated from the `xpChange` values
+   * recorded in `game_history`. The `all` period keeps ranking the stored
+   * lifetime `xp` total, so a recent high scorer can outrank the lifetime
+   * leader on a short board without changing the all-time board.
+   *
+   * Accepts either an options object or the legacy positional
+   * `(limit, offset, period)` arguments.
    */
   async getLeaderboard(
     optionsOrLimit: LeaderboardOptions | number = {},
@@ -857,15 +882,23 @@ export class UsersService {
     let limit: number;
     let offset: number;
     let period: LeaderboardPeriod;
+    let sort: LeaderboardSort;
+    let order: LeaderboardOrder;
+    let userId: string | undefined;
 
     if (typeof optionsOrLimit === 'number') {
       limit = optionsOrLimit;
       offset = offsetArg;
       period = periodArg;
+      sort = 'xp';
+      order = 'DESC';
     } else {
       limit = optionsOrLimit.limit ?? 20;
       offset = optionsOrLimit.offset ?? 0;
       period = optionsOrLimit.period ?? 'all';
+      sort = optionsOrLimit.sort ?? 'xp';
+      order = optionsOrLimit.order ?? 'DESC';
+      userId = optionsOrLimit.userId;
     }
 
     if (!LEADERBOARD_PERIODS.includes(period)) {
@@ -873,52 +906,205 @@ export class UsersService {
         `Invalid leaderboard period: ${period}. Expected one of ${LEADERBOARD_PERIODS.join(', ')}`,
       );
     }
+    if (!LEADERBOARD_SORTS.includes(sort)) {
+      throw new BadRequestException(
+        `Invalid leaderboard sort: ${sort}. Expected one of ${LEADERBOARD_SORTS.join(', ')}`,
+      );
+    }
+    if (!LEADERBOARD_ORDERS.includes(order)) {
+      throw new BadRequestException(
+        `Invalid leaderboard order: ${order}. Expected one of ${LEADERBOARD_ORDERS.join(', ')}`,
+      );
+    }
+    if (!Number.isInteger(limit) || limit < 1 || offset < 0) {
+      throw new BadRequestException(
+        'Leaderboard limit must be a positive integer and offset non-negative',
+      );
+    }
 
-    const safeLimit = Math.min(Math.max(limit, 1), MAX_PAGE_SIZE);
+    const safeLimit = Math.min(limit, MAX_PAGE_SIZE);
     const safeOffset = Math.max(offset, 0);
 
-    // With AUTH_REQUIRE_VERIFIED_EMAIL on, unverified accounts are not listed.
-    const verifiedOnly = isVerifiedEmailRequired()
-      ? 'WHERE "emailVerifiedAt" IS NOT NULL'
-      : '';
+    // Cached per page: the same board is requested over and over, and the
+    // TTL comes from cacheConfig so it is expressed in milliseconds.
+    const cacheKey = [
+      'leaderboard',
+      sort,
+      order,
+      period,
+      safeLimit,
+      safeOffset,
+      isVerifiedEmailRequired() ? 'verified' : 'all',
+    ].join(':');
+    const cached = await this.cacheManager.get<Record<string, unknown>>(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const fragments = this.leaderboardFragments(sort, period);
+    const conditions = this.rankedUserConditions();
+    const score = fragments.scoreExpression;
+    const xp = fragments.xpExpression;
 
     const rows = await this.userRepository.query(
-      `SELECT id, username, xp, level, "levelTitle",
-              RANK() OVER (ORDER BY xp DESC) AS rank
+      `SELECT users.id, users.username, ${xp} AS xp, users.level,
+              users."levelTitle",
+              RANK() OVER (ORDER BY ${score} ${order}, users.id ASC) AS rank
          FROM users
-        ${verifiedOnly}
-        WHERE "isActive" = true
-        ORDER BY xp DESC, id ASC
-        LIMIT $1 OFFSET $2`,
-      [safeLimit, safeOffset],
+         ${fragments.join}
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY ${score} ${order}, users.id ASC
+        LIMIT $${fragments.parameters.length + 1}
+        OFFSET $${fragments.parameters.length + 2}`,
+      [...fragments.parameters, safeLimit, safeOffset],
     );
 
-    return rows.map((row: any) => ({
-      ...row,
-      rank: Number(row.rank),
-    }));
+    const totals = await this.userRepository.query(
+      `SELECT COUNT(*)::int AS total
+         FROM users
+         ${fragments.join}
+        WHERE ${conditions.join(' AND ')}`,
+      fragments.parameters,
+    );
+
+    const result = {
+      data: rows.map((row: any) => ({
+        ...row,
+        xp: Number(row.xp),
+        rank: Number(row.rank),
+      })),
+      meta: {
+        total: Number(totals[0]?.total ?? 0),
+        limit: safeLimit,
+        offset: safeOffset,
+        sort,
+        order,
+      },
+      ...(userId ? { myRank: await this.rankOfUser(userId, fragments) } : {}),
+    };
+
+    await this.cacheManager.set(cacheKey, result, cacheConfig.leaderboardTtlMs);
+    return result;
   }
 
   /**
-   * Rank of a single user, using the same competition ranking as the
-   * leaderboard page so tied users see the same rank in both places.
+   * Conditions shared by every ranked population: active accounts, plus
+   * verified ones when AUTH_REQUIRE_VERIFIED_EMAIL is on. The leaderboard
+   * page and getMyRank rank exactly this population, so an excluded account
+   * can never shift a rank shown on either endpoint.
    */
-  async getMyRank(userId: string) {
-    const rows = await this.userRepository.query(
-      `SELECT rank FROM (
-         SELECT id, RANK() OVER (ORDER BY xp DESC) AS rank
-           FROM users
-           WHERE "isActive" = true
-       ) ranked
-       WHERE id = $1`,
-      [userId],
-    );
+  private rankedUserConditions(): string[] {
+    const conditions = ['users."isActive" = true'];
+    if (isVerifiedEmailRequired()) {
+      conditions.push('users."emailVerifiedAt" IS NOT NULL');
+    }
+    return conditions;
+  }
 
-    if (!rows.length) {
-      throw new NotFoundException(`User with ID ${userId} not found`);
+  /**
+   * SQL pieces both the leaderboard page and getMyRank rank by. Weekly and
+   * monthly boards join an aggregate of the `xpChange` values recorded in
+   * `game_history` since the start of the window; the `all` board ranks the
+   * stored lifetime total, so no join is needed.
+   */
+  private leaderboardFragments(
+    sort: LeaderboardSort,
+    period: LeaderboardPeriod,
+  ): {
+    scoreExpression: string;
+    xpExpression: string;
+    join: string;
+    parameters: unknown[];
+  } {
+    const periodStart = this.leaderboardPeriodStart(period);
+    if (!periodStart) {
+      return {
+        scoreExpression: LEADERBOARD_SORT_COLUMNS[sort],
+        xpExpression: 'users.xp',
+        join: '',
+        parameters: [],
+      };
     }
 
-    return { rank: Number(rows[0].rank) };
+    return {
+      // Ranking by xp on a period board ranks the period aggregate; the
+      // other sorts keep ranking their own column.
+      scoreExpression:
+        sort === 'xp'
+          ? 'period_scores."periodXp"'
+          : LEADERBOARD_SORT_COLUMNS[sort],
+      xpExpression: 'period_scores."periodXp"',
+      join: `JOIN (
+         SELECT gh."playerId" AS "userId", SUM(gh."xpChange") AS "periodXp"
+           FROM game_history gh
+          WHERE gh."createdAt" >= $1
+          GROUP BY gh."playerId"
+       ) period_scores ON period_scores."userId" = users.id`,
+      parameters: [periodStart],
+    };
+  }
+
+  /**
+   * UTC start of the window a period ranks; null for 'all', which ranks the
+   * stored lifetime total. Weekly windows start Monday 00:00 UTC and monthly
+   * windows on the first day of the current UTC month. The window is
+   * half-open (`createdAt >= start`), so a change recorded exactly at the
+   * cutoff is counted once, by this period only.
+   */
+  private leaderboardPeriodStart(period: LeaderboardPeriod): Date | null {
+    const now = new Date();
+    if (period === 'weekly') {
+      const start = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()),
+      );
+      const daysSinceMonday = (start.getUTCDay() + 6) % 7;
+      start.setUTCDate(start.getUTCDate() - daysSinceMonday);
+      return start;
+    }
+    if (period === 'monthly') {
+      return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    }
+    return null;
+  }
+
+  /**
+   * Competition rank of one user among the same population, scored by the
+   * same expression as the board it is reported next to. Users outside the
+   * ranked population - inactive, unverified while verification is required,
+   * or without activity inside a period window - are unranked and get null.
+   */
+  private async rankOfUser(
+    userId: string,
+    fragments: {
+      scoreExpression: string;
+      join: string;
+      parameters: unknown[];
+    },
+  ): Promise<number | null> {
+    const rows = await this.userRepository.query(
+      `SELECT rank FROM (
+         SELECT users.id AS id,
+                RANK() OVER (ORDER BY ${fragments.scoreExpression} DESC, users.id ASC) AS rank
+           FROM users
+           ${fragments.join}
+          WHERE ${this.rankedUserConditions().join(' AND ')}
+       ) ranked
+       WHERE ranked.id = $${fragments.parameters.length + 1}`,
+      [...fragments.parameters, userId],
+    );
+
+    return rows.length ? Number(rows[0].rank) : null;
+  }
+
+  /**
+   * Rank of a single user on the lifetime board, inside the same ranked
+   * population and with the same competition ranking as the leaderboard
+   * page, so tied users see the same rank in both places. A player outside
+   * that population is unranked and gets `rank: null`.
+   */
+  async getMyRank(userId: string) {
+    const fragments = this.leaderboardFragments('xp', 'all');
+    return { rank: await this.rankOfUser(userId, fragments) };
   }
 
   /**
