@@ -88,8 +88,6 @@ describe('GameLogicService', () => {
 
     dataSource = {
       transaction: jest.fn(async (cb: any) => cb(transactionManager)),
-    dataSource = {
-      transaction: jest.fn(),
     };
 
     const module: TestingModule = await Test.createTestingModule({

@@ -100,7 +100,7 @@ describe('R4-081: withdrawal intent', () => {
 });
 
 describe('R4-082: Unicode-aware snippets', () => {
-  const astronaut = '👩🏽‍🚀';
+  const astronaut = '👩🏽\u200d🚀';
   const eAcute = 'é';
 
   it.each([

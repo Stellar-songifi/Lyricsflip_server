@@ -320,7 +320,8 @@ export class LyricsService {
       CreateLyricsDto
     > & { content?: string | null };
     const fields: Partial<Lyrics> = {};
-    for (const [key, value] of Object.entries(rest)) {
+    for (const key of ["source","sourceUrl","licence","artist","artistAliases","songTitle","titleAliases","genre","category","difficulty"] as const) {
+      const value = rest[key];
       if (value !== undefined) (fields as Record<string, unknown>)[key] = value;
     }
 

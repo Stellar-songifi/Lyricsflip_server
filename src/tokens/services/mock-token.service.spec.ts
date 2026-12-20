@@ -9,7 +9,6 @@ import { toStroops } from '../../stellar/amount.util';
 import {
   ESCROW_SCENARIO_VECTORS,
   EscrowScenarioVector,
-  normalizeDeltas,
 } from '../fixtures/escrow-scenario.vectors';
 
 const PLAYER_A = '123e4567-e89b-12d3-a456-426614174000';
@@ -533,7 +532,7 @@ describe('MockTokenService', () => {
      * explicitly on the vector via `expectedDifference`.
      */
     const runVector = async (vector: EscrowScenarioVector) => {
-      const balances = new Map<string, number>(
+      const balances = new Map<string, string>(
         Object.entries(vector.initialBalances).map(([id, amount]) => [
           id,
           toStroops(amount),
@@ -550,7 +549,7 @@ describe('MockTokenService', () => {
           }),
       );
       (mockEntityManager.save as jest.Mock).mockImplementation(
-        (entity: { id: string; mockBalance: number }) => {
+        (entity: { id: string; mockBalance: string }) => {
           balances.set(entity.id, entity.mockBalance);
           return Promise.resolve(entity);
         },
@@ -574,12 +573,12 @@ describe('MockTokenService', () => {
         await service.refundEscrow(vectorContext);
       }
 
-      const deltas: Record<string, number> = {};
+      const deltas: Record<string, string> = {};
       for (const id of Object.keys(vector.initialBalances)) {
-        deltas[id] = (balances.get(id) ?? 0) - toStroops(vector.initialBalances[id]);
+        deltas[id] = (BigInt(balances.get(id) ?? 0) - BigInt(toStroops(vector.initialBalances[id]))).toString();
       }
 
-      return normalizeDeltas(deltas);
+      return deltas;
     };
 
     it.each(ESCROW_SCENARIO_VECTORS.map((v) => [v.name, v] as const))(

@@ -2,7 +2,7 @@ import { registerDecorator, ValidationOptions } from 'class-validator';
 
 /**
  * Snippet length unit (R4-082): user-perceived characters (extended grapheme
- * clusters), not UTF-16 code units. An emoji such as 👩🏽‍🚀 or a letter with
+ * clusters), not UTF-16 code units. An emoji such as a joined astronaut emoji or a letter with
  * a combining accent counts as one character, so the 150-character limit
  * means the same thing in validation, single create and bulk import, and a
  * generated clue is never cut through the middle of a character.

@@ -84,7 +84,6 @@ const i18nImports = i18nPath
       }),
     ]
   : [];
-=======
 
 @Module({
   imports: [

@@ -866,7 +866,7 @@ export class WagerService {
   async toView(wager: Wager, userId: string): Promise<WagerViewDto> {
     const isStellar = wager.settlementMode === 'stellar';
 
-    let pot: { deadlineLedger?: number | null } | null = null;
+    let pot: Awaited<ReturnType<EscrowContractService['getPot']>> | null = null;
     let freshness: WagerViewDto['freshness'] = 'fresh';
 
     if (isStellar && wager.escrowTxHash) {
@@ -903,7 +903,7 @@ export class WagerService {
   private buildView(
     wager: Wager,
     userId: string,
-    pot: { deadlineLedger?: number | null } | null,
+    pot: Awaited<ReturnType<EscrowContractService['getPot']>> | null,
     freshness: WagerViewDto['freshness'],
   ): WagerViewDto {
     const isStellar = wager.settlementMode === 'stellar';
@@ -1069,6 +1069,7 @@ export class WagerService {
     wager.settlementGrossStroops = amounts.grossStroops;
     wager.settlementFeeStroops = amounts.feeStroops;
     wager.settlementNetStroops = amounts.netStroops;
+  }
   /**
    * Computes the amount the requesting participant can still claim from the
    * pot, based on the decoded on-chain claim state. Returns `null` when the

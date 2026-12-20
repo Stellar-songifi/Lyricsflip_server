@@ -2,7 +2,7 @@ import { Module } from '@nestjs/common';
 import { ConditionalModule } from '@nestjs/config';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { TypeOrmModule } from '@nestjs/typeorm';
-import { Notification } from './notification.entity';
+import { Notification } from './entities/notification.entity';
 import { NotificationsController, NotificationsDevController } from './notifications.controller';
 import { NotificationsService } from './notifications.service';
 import { RealtimeModule } from '../realtime/realtime.module';

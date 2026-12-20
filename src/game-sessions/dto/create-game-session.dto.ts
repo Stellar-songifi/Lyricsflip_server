@@ -13,7 +13,7 @@ import {
   GameMode,
 } from '../entities/game-session.entity';
 import { ApiProperty } from '@nestjs/swagger';
-import { getTokenDecimals } from '../../common/utils/amount.util';
+import { getTokenDecimals } from '../../stellar/token-decimals';
 
 /**
  * Responsible-play policy for wagers.

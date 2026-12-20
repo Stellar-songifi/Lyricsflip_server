@@ -101,6 +101,7 @@ export class AdminService {
 
   async resolveReport(id: string, adminId: string, dto: ResolvePlayerReportDto) {
     return resolvePlayerReport(this.userRepository.manager, id, adminId, dto);
+  }
   private async cached<T>(key: string, loader: () => Promise<T>): Promise<T> {
     const now = Date.now();
     const hit = this.analyticsCache.get(key);

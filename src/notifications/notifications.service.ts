@@ -1,7 +1,7 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Injectable, Logger, Inject, Optional } from '@nestjs/common';
 import { EventEmitter2, OnEvent } from '@nestjs/event-emitter';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository, LessThan } from 'typeorm';
+import { Repository, IsNull, LessThan } from 'typeorm';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { 
   NotificationPayload, 
@@ -17,7 +17,7 @@ import {
 import { Notification } from './entities/notification.entity';
 import { RealtimeRoomsService } from '../realtime/realtime-rooms.service';
 import { PushService } from '../push/push.service';
-import { PushNotificationType } from '../push/interfaces/push-notification.interface';
+import { PushNotificationType } from '../push/push.service';
 import { RealtimePublisher } from '../realtime/realtime.publisher';
 
 const RETENTION_DAYS = 90;
@@ -66,7 +66,7 @@ export class NotificationsService {
     @InjectRepository(Notification)
     private readonly notificationRepository: Repository<Notification>,
     private readonly realtimeRooms: RealtimeRoomsService,
-    @Optional() private readonly pushService?: PushService,
+    @Optional() @Inject(PushService) private readonly pushService: PushService | undefined,
     private readonly realtimePublisher: RealtimePublisher,
   ) {}
 
@@ -248,7 +248,7 @@ export class NotificationsService {
 
   async markAllAsRead(userId: string): Promise<number> {
     const result = await this.notificationRepository.update(
-      { userId, readAt: null },
+      { userId, readAt: IsNull() },
       { readAt: new Date() },
     );
 
@@ -262,7 +262,7 @@ export class NotificationsService {
 
   async getUnreadCount(userId: string): Promise<number> {
     const count = await this.notificationRepository.count({
-      where: { userId, readAt: null },
+      where: { userId, readAt: IsNull() },
     });
 
     return Math.max(0, count);

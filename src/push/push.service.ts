@@ -1,10 +1,12 @@
-import { Injectable, Logger, Optional } from '@nestjs/common';
+import { Injectable, Logger, Optional, Inject } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { CreatePushSubscriptionDto } from './dto/create-push-subscription.dto';
 import { PushSubscription } from './entities/push-subscription.entity';
 
 export type PushNotificationType =
+  | 'achievement_unlocked'
+  | 'challenge_completed'
   | 'invitation'
   | 'match_found'
   | 'your_turn'
@@ -30,12 +32,12 @@ export interface QuietHours {
   timezone?: string;
 }
 
-export type PushDeliveryOutcome = 'success' | 'failure' | 'timeout';
+export type PushAttemptOutcome = 'success' | 'failure' | 'timeout';
 
 export interface PushDeliveryResult {
   subscriptionId: string;
   endpoint: string;
-  outcome: PushDeliveryOutcome;
+  outcome: PushAttemptOutcome;
   status?: number;
 }
 
@@ -112,9 +114,19 @@ export class PushService {
     @InjectRepository(PushSubscription)
     private readonly subscriptionRepository?: Repository<PushSubscription>,
     @Optional()
+    @Inject(PUSH_TRANSPORT)
     private readonly transport?: PushTransport,
     @Optional() options: PushServiceOptions = {},
-  ) { this.maxConcurrency = Math.max(1,options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY); this.deliveryTimeoutMs = Math.max(1,options.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS); }
+  ) {
+    this.maxConcurrency = Math.max(
+      1,
+      options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY,
+    );
+    this.deliveryTimeoutMs = Math.max(
+      1,
+      options.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS,
+    );
+  }
 
   async registerSubscription(
     userId: string,
@@ -158,6 +170,7 @@ export class PushService {
         platform: record.platform,
         fcmToken: dto.fcmToken ?? null,
         apnsToken: dto.apnsToken ?? null,
+        timezone: dto.timezone ?? null,
       },
       ['id'],
     );
@@ -187,6 +200,7 @@ export class PushService {
       platform: row.platform,
       fcmToken: row.fcmToken ?? undefined,
       apnsToken: row.apnsToken ?? undefined,
+      timezone: row.timezone ?? undefined,
       createdAt: row.createdAt,
     };
   }
@@ -268,7 +282,10 @@ export class PushService {
 
     try {
       const outcome = await Promise.race([
-        this.deliver(sub, payload).then(r => ({status: r.outcome === "accepted" ? 200 : r.outcome === "gone" ? 410 : 503})),
+        this.deliver(sub, payload).then((r) => ({
+          status:
+            r.outcome === 'accepted' ? 200 : r.outcome === 'gone' ? 410 : 503,
+        })),
         timeout,
       ]);
 
@@ -353,7 +370,9 @@ export class PushService {
   private resolveTimezone(timezone?: string): string {
     if (!timezone) return 'UTC';
     try {
-      new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(new Date());
+      new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(
+        new Date(),
+      );
       return timezone;
     } catch {
       this.logger.warn(`invalid timezone "${timezone}"; falling back to UTC`);
@@ -388,7 +407,9 @@ export class PushService {
     try {
       const receipt = await this.transport!.send(sub, payload);
       if (receipt.outcome === 'gone') {
-        this.logger.debug(`push gone for ${sub.endpoint}; pruning subscription`);
+        this.logger.debug(
+          `push gone for ${sub.endpoint}; pruning subscription`,
+        );
       } else if (receipt.outcome === 'temporary_failure') {
         this.logger.warn(
           `push temporary failure (${receipt.statusCode ?? 'unknown'}) for ${sub.endpoint}`,

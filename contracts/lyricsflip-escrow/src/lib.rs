@@ -575,14 +575,10 @@ impl EscrowContract {
             None => panic_with_error!(env, Error::StakeOutOfRange),
         };
         let fee = if fee_bps > 0 {
-            let product = match total.checked_mul(fee_bps as i128) {
-                Some(v) => v,
-                None => panic_with_error!(env, Error::StakeOutOfRange),
-            };
-            match product.checked_div(BPS_DENOMINATOR as i128) {
-                Some(v) => v,
-                None => panic_with_error!(env, Error::StakeOutOfRange),
-            }
+            // Divide first to keep intermediate products within i128.
+            let denominator = BPS_DENOMINATOR as i128;
+            let rate = fee_bps as i128;
+            (total / denominator) * rate + ((total % denominator) * rate) / denominator
         } else {
             0
         };
