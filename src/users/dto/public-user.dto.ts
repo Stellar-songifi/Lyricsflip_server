@@ -1,5 +1,6 @@
 import { ApiProperty } from '@nestjs/swagger';
 import { User, UserLevel } from '../entities/user.entity';
+import { getLevelForXp } from '../../xp-level/xp-level.constants';
 
 /** The minimum needed to show another player: who they are, nothing else. */
 export class PlayerSummaryDto {
@@ -58,22 +59,32 @@ export class PublicUserDto {
   @ApiProperty({ type: [PublicAchievementDto] })
   achievements: PublicAchievementDto[];
 
+  /**
+   * Single canonical projection for public player cards. Missing inputs fall
+   * back to first-time-player defaults: zero games and no achievements.
+   * Level and title are derived from XP so the card always agrees with the
+   * authoritative progression table.
+   */
   static from(
-    user: User,
-    record: { wins: number; losses: number },
-    achievements: PublicAchievementDto[],
+    user: Pick<User, 'username' | 'xp' | 'createdAt'>,
+    record?: { wins?: number; losses?: number } | null,
+    achievements?: PublicAchievementDto[] | null,
   ): PublicUserDto {
-    const games = record.wins + record.losses;
+    const wins = record?.wins ?? 0;
+    const losses = record?.losses ?? 0;
+    const games = wins + losses;
+    const xp = user.xp ?? 0;
+    const { level, levelTitle } = getLevelForXp(xp);
     return {
       username: user.username,
-      level: user.level,
-      levelTitle: user.levelTitle,
-      xp: user.xp,
+      level,
+      levelTitle,
+      xp,
       createdAt: user.createdAt,
-      wins: record.wins,
-      losses: record.losses,
-      winRate: games > 0 ? record.wins / games : 0,
-      achievements,
+      wins,
+      losses,
+      winRate: games > 0 ? wins / games : 0,
+      achievements: achievements ?? [],
     };
   }
 }

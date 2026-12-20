@@ -295,7 +295,7 @@ export class UsersController {
   findPublicByUsername(
     @Param('username') username: string,
   ): Promise<PublicUserDto> {
-    return this.usersService.getPublicProfile(username);
+    return this.usersService.findPublicProfile(username);
   }
 
   @Get(':id')

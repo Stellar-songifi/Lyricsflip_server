@@ -145,9 +145,13 @@ export class UsersService {
   }
 
   /**
-   * The one public view of a player (GET /users/:username/public): the
-   * fields in PublicUserDto and nothing else. Looked up case-insensitively;
+   * The one canonical public view of a player (GET /users/:username/public):
+   * the fields in PublicUserDto and nothing else. Looked up case-insensitively;
    * deactivated and anonymised accounts are 404. Cached for a minute.
+   *
+   * First-time players always receive the full shape with explicit empty
+   * values: `wins: 0`, `losses: 0`, `winRate: 0`, `achievements: []`, and
+   * `level`/`levelTitle` derived from their XP.
    */
   async findPublicProfile(username: string): Promise<PublicUserDto> {
     const cacheKey = `users:public:${username.toLowerCase()}`;
@@ -173,7 +177,19 @@ export class UsersService {
       this.getPublicAchievements(user.id),
     ]);
 
-    const profile = PublicUserDto.from(user, record, achievements);
+    const wins = record?.wins ?? 0;
+    const losses = record?.losses ?? 0;
+    const completedGames = wins + losses;
+    const winRate = completedGames > 0 ? wins / completedGames : 0;
+
+    const level = user.level ?? 1;
+    const levelTitle = this.getLevelTitle(level);
+
+    const profile = PublicUserDto.from(
+      user,
+      { wins, losses, winRate, completedGames },
+      achievements ?? [],
+    );
     await this.cacheManager.set(cacheKey, profile, PUBLIC_PROFILE_CACHE_TTL_MS);
     return profile;
   }
@@ -200,7 +216,9 @@ export class UsersService {
   }
 
   /**
-   * Alias used by the controller for the public profile lookup.
+   * Alias used by the controller for the public profile lookup. Delegates to
+   * the canonical projection so controller and internal callers always see
+   * identical fields.
    */
   async getPublicProfile(username: string): Promise<PublicUserDto> {
     return this.findPublicProfile(username);
@@ -210,6 +228,9 @@ export class UsersService {
    * Wins and losses in completed two-player sessions. Wagered matches are
    * sessions too, so they are counted here once, not again from wagers.
    * Sessions that ended without a winner (draws) count as neither.
+   *
+   * A first-time player with no completed sessions gets `{ wins: 0,
+   * losses: 0 }`.
    */
   private async getHeadToHeadRecord(
     userId: string,
@@ -237,11 +258,16 @@ export class UsersService {
     };
   }
 
+  /**
+   * Public achievements for a player. Returns an empty list when the
+   * optional AchievementsService is unavailable or the player has unlocked
+   * nothing yet.
+   */
   private async getPublicAchievements(userId: string) {
     if (!this.achievementsService) {
       return [];
     }
-    const unlocked = await this.achievementsService.listForUser(userId);
+    const unlocked = (await this.achievementsService.listForUser(userId)) ?? [];
     return unlocked.map(({ code, name, description }) => ({
       code,
       name,
@@ -250,9 +276,10 @@ export class UsersService {
   }
 
   /**
-   * Alias used by the controller for the public profile lookup.
+   * Alias used by internal callers for the public profile lookup. Delegates
+   * to the canonical projection.
    */
-  async findByUsername(username: string) {
+  async findByUsername(username: string): Promise<PublicUserDto> {
     return this.findPublicProfile(username);
   }
 
