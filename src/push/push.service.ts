@@ -20,8 +20,32 @@ export interface PushSubscriptionRecord {
   platform: 'web' | 'android' | 'ios';
   fcmToken?: string;
   apnsToken?: string;
+  timezone?: string;
   createdAt: Date;
 }
+
+export interface QuietHours {
+  start: number;
+  end: number;
+  timezone?: string;
+}
+
+export type PushDeliveryOutcome = 'success' | 'failure' | 'timeout';
+
+export interface PushDeliveryResult {
+  subscriptionId: string;
+  endpoint: string;
+  outcome: PushDeliveryOutcome;
+  status?: number;
+}
+
+export interface PushServiceOptions {
+  maxConcurrency?: number;
+  deliveryTimeoutMs?: number;
+}
+
+const DEFAULT_MAX_CONCURRENCY = 4;
+const DEFAULT_DELIVERY_TIMEOUT_MS = 5000;
 
 export interface PushPayload {
   title: string;
@@ -75,6 +99,14 @@ export const PUSH_TRANSPORT = Symbol('PUSH_TRANSPORT');
 @Injectable()
 export class PushService {
   private readonly logger = new Logger(PushService.name);
+  private readonly maxConcurrency: number;
+  private readonly deliveryTimeoutMs: number;
+
+  protected now(): Date {
+  /** Controllable clock used for quiet-hours evaluation. */
+  protected now(): Date {
+    return new Date();
+  }
 
   constructor(
     @Optional()
@@ -82,7 +114,8 @@ export class PushService {
     private readonly subscriptionRepository?: Repository<PushSubscription>,
     @Optional()
     private readonly transport?: PushTransport,
-  ) {}
+    @Optional() options: PushServiceOptions = {},
+  ) { this.maxConcurrency = Math.max(1,options.maxConcurrency ?? DEFAULT_MAX_CONCURRENCY); this.deliveryTimeoutMs = Math.max(1,options.deliveryTimeoutMs ?? DEFAULT_DELIVERY_TIMEOUT_MS); }
 
   async registerSubscription(
     userId: string,
@@ -106,7 +139,8 @@ export class PushService {
       platform: dto.platform ?? 'web',
       fcmToken: dto.fcmToken,
       apnsToken: dto.apnsToken,
-      createdAt: new Date(),
+      timezone: dto.timezone,
+      createdAt: this.now(),
     };
 
     if (!this.subscriptionRepository) {
@@ -169,12 +203,12 @@ export class PushService {
     preferences?: {
       pushEnabled?: boolean;
       pushTypes?: Partial<Record<PushNotificationType, boolean>>;
-      quietHours?: { start: number; end: number };
+      quietHours?: QuietHours;
+      timezone?: string;
     },
   ): Promise<number> {
     if (preferences?.pushEnabled === false) return 0;
     if (preferences?.pushTypes?.[type] === false) return 0;
-    if (this.isQuietHours(preferences?.quietHours)) return 0;
 
     if (!this.isTransportEnabled()) {
       this.logger.debug('push transport disabled; reporting zero deliveries');
@@ -182,32 +216,160 @@ export class PushService {
     }
 
     const subs = await this.getSubscriptionsForUser(userId);
-    let delivered = 0;
-    for (const sub of subs) {
-      const receipt = await this.deliver(sub, payload);
-      if (receipt.outcome === 'accepted') {
-        delivered += 1;
-      } else if (receipt.outcome === 'gone') {
-        await this.removeSubscription(sub.id);
-      }
-      // temporary_failure / disabled: keep the subscription for retry.
+      preferences?.quietHours?.timezone ??
+      preferences?.timezone ??
+      subs.find((s) => s.timezone)?.timezone;
+
+    if (this.isQuietHours(preferences?.quietHours, timezone, this.now())) {
+      return 0;
     }
-    return delivered;
+
+    const results = await this.deliverAll(subs, payload);
+    return results.filter((r) => r.outcome === 'success').length;
   }
 
   private isTransportEnabled(): boolean {
     return Boolean(this.transport && this.transport.enabled);
   }
 
-  private isQuietHours(
-    quiet?: { start: number; end: number },
-    now: Date = new Date(),
+  /**
+   * Fan out deliveries with bounded concurrency and a per-delivery timeout.
+   * A stalled or failing destination never blocks or cancels the others.
+   */
+  async deliverAll(
+    subs: PushSubscriptionRecord[],
+    payload: PushPayload,
+  ): Promise<PushDeliveryResult[]> {
+    const results: PushDeliveryResult[] = new Array(subs.length);
+    let nextIndex = 0;
+
+    const worker = async (): Promise<void> => {
+      while (true) {
+        const index = nextIndex++;
+        if (index >= subs.length) return;
+        const sub = subs[index];
+        results[index] = await this.deliverIsolated(sub, payload);
+      }
+    };
+
+    const workerCount = Math.min(this.maxConcurrency, subs.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    return results;
+  }
+
+  private async deliverIsolated(
+    sub: PushSubscriptionRecord,
+    payload: PushPayload,
+  ): Promise<PushDeliveryResult> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), this.deliveryTimeoutMs);
+    });
+
+    try {
+      const outcome = await Promise.race([
+        this.deliver(sub, payload).then(r => ({status: r.outcome === "accepted" ? 200 : r.outcome === "gone" ? 410 : 503})),
+        timeout,
+      ]);
+
+      if (outcome === 'timeout') {
+        this.logger.warn(`push delivery timed out for ${sub.endpoint}`);
+        return {
+          subscriptionId: sub.id,
+          endpoint: sub.endpoint,
+          outcome: 'timeout',
+        };
+      }
+
+      const { status } = outcome;
+      if (status === 404 || status === 410) {
+        await this.removeSubscription(sub.id);
+        return {
+          subscriptionId: sub.id,
+          endpoint: sub.endpoint,
+          outcome: 'failure',
+          status,
+        };
+      }
+
+      const success = status >= 200 && status < 300;
+      return {
+        subscriptionId: sub.id,
+        endpoint: sub.endpoint,
+        outcome: success ? 'success' : 'failure',
+        status,
+      };
+    } catch (err) {
+      this.logger.warn(
+        `push delivery error for ${sub.endpoint}: ${(err as Error)?.message}`,
+      );
+      return {
+        subscriptionId: sub.id,
+        endpoint: sub.endpoint,
+        outcome: 'failure',
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Evaluate quiet hours in the player's timezone. Hour boundaries are
+   * inclusive at `start` and exclusive at `end`, so an overnight window ends
+   * exactly at the configured local hour.
+   */
+  isQuietHours(
+    quiet?: QuietHours,
+    timezone?: string,
+    now: Date = this.now(),
   ): boolean {
     if (!quiet) return false;
-    const hour = now.getHours();
-    return quiet.start <= quiet.end
-      ? hour >= quiet.start && hour < quiet.end
-      : hour >= quiet.start || hour < quiet.end;
+    const { start, end } = quiet;
+    if (!this.isValidHour(start) || !this.isValidHour(end)) {
+      this.logger.warn(
+        `invalid quiet hours boundaries (${start}, ${end}); ignoring`,
+      );
+      return false;
+    }
+    if (start === end) return false;
+
+    const tz = this.resolveTimezone(quiet.timezone ?? timezone);
+    const hour = this.localHour(now, tz);
+
+    return start < end
+      ? hour >= start && hour < end
+      : hour >= start || hour < end;
+  }
+
+  private isValidHour(hour: unknown): hour is number {
+    return (
+      typeof hour === 'number' &&
+      Number.isInteger(hour) &&
+      hour >= 0 &&
+      hour <= 23
+    );
+  }
+
+  private resolveTimezone(timezone?: string): string {
+    if (!timezone) return 'UTC';
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: timezone }).format(new Date());
+      return timezone;
+    } catch {
+      this.logger.warn(`invalid timezone "${timezone}"; falling back to UTC`);
+      return 'UTC';
+    }
+  }
+
+  private localHour(now: Date, timezone: string): number {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour: 'numeric',
+      hour12: false,
+    }).formatToParts(now);
+    const hourPart = parts.find((p) => p.type === 'hour')?.value ?? '0';
+    // Some environments format midnight as "24".
+    return Number(hourPart) % 24;
   }
 
   /**
@@ -215,7 +377,7 @@ export class PushService {
    * provider receipt so callers can count accepted deliveries and prune only
    * permanently gone subscriptions (404/410).
    */
-  private async deliver(
+  protected async deliver(
     sub: PushSubscriptionRecord,
     payload: PushPayload,
   ): Promise<PushDeliveryReceipt> {

@@ -5,6 +5,7 @@ import {
   toPaginated,
 } from '../../common/dto/paginated-response.dto';
 import { WagerViewDto } from '../dto/wager-view.dto';
+import { DataSource } from 'typeorm';
 import { ErrorCode } from '../../common/exceptions/domain.exception';
 import {
   Injectable,
@@ -774,12 +775,30 @@ export class WagerService {
   async getUserWagerPage(userId: string, query: PaginationQueryDto) {
     const limit = query.limit ?? DEFAULT_PAGE_SIZE;
     const offset = query.offset ?? 0;
+
+    // Stored history is the source of truth: fetch rows and the original total
+    // independently so ledger enrichment can never shrink or reject the page.
     const [wagers, total] = await this.wagerRepository.findAndCount(
       this.historyOptions(userId, limit, offset),
     );
-    const data = await Promise.all(
+
+    // Optional ledger enrichment is isolated per row. A failing pot lookup
+    // degrades only that entry's freshness, never the whole page.
+    const settled = await Promise.allSettled(
       wagers.map((wager) => this.toView(wager, userId)),
     );
+
+    const data = settled.map((result, index) => {
+      if (result.status === 'fulfilled') {
+        return result.value;
+      }
+      const wager = wagers[index];
+      this.logger.warn(
+        `Ledger enrichment failed for wager ${wager.id}: ${(result.reason as Error)?.message}`,
+      );
+      return this.toViewFromStored(wager, userId, 'unavailable');
+    });
+
     return toPaginated(data, total, limit, offset);
   }
 
@@ -846,12 +865,55 @@ export class WagerService {
 
   async toView(wager: Wager, userId: string): Promise<WagerViewDto> {
     const isStellar = wager.settlementMode === 'stellar';
+
+    let pot: { deadlineLedger?: number | null } | null = null;
+    let freshness: WagerViewDto['freshness'] = 'fresh';
+
+    if (isStellar && wager.escrowTxHash) {
+      if (!this.escrow) {
+        freshness = 'unavailable';
+      } else {
+        try {
+          pot = await this.escrow.getPot(wager.sessionId);
+        } catch (error) {
+          this.logger.warn(
+            `Pot lookup failed for wager ${wager.id}: ${(error as Error)?.message}`,
+          );
+          freshness = 'unavailable';
+        }
+      }
+    }
+
+    return this.buildView(wager, userId, pot, freshness);
+  }
+
+  /**
+   * Builds a view from stored data only, used when ledger enrichment fails.
+   * The freshness flag distinguishes unavailable ledger data from a genuinely
+   * absent deadline.
+   */
+  private toViewFromStored(
+    wager: Wager,
+    userId: string,
+    freshness: WagerViewDto['freshness'],
+  ): WagerViewDto {
+    return this.buildView(wager, userId, null, freshness);
+  }
+
+  private buildView(
+    wager: Wager,
+    userId: string,
+    pot: { deadlineLedger?: number | null } | null,
+    freshness: WagerViewDto['freshness'],
+  ): WagerViewDto {
+    const isStellar = wager.settlementMode === 'stellar';
     // Prefer the network snapshotted when the wager was recorded so a later
     // configuration change cannot rewrite historical explorer links.
     const network =
       wager.network ??
       this.configService.get<string>('STELLAR_NETWORK', 'testnet');
     const fallbackDecimals = this.activeDecimals;
+
     const transaction = (hash: string | null | undefined) =>
       hash
         ? {
@@ -927,6 +989,7 @@ export class WagerService {
       settlement: transaction(wager.settlementTxHash),
       claimDeadlineLedger: wager.claimDeadlineLedger ?? null,
       stakeDeadline: wager.stakeDeadline ?? null,
+      freshness,
     };
   }
 

@@ -6,11 +6,33 @@ import {
   IsOptional,
   IsString,
   IsUrl,
+  Validate,
   ValidateNested,
+  ValidatorConstraint,
+  ValidatorConstraintInterface,
 } from 'class-validator';
 
 export const PUSH_PLATFORMS = ['web', 'android', 'ios'] as const;
 export type PushPlatform = (typeof PUSH_PLATFORMS)[number];
+
+@ValidatorConstraint({ name: 'isIanaTimeZone', async: false })
+export class IsIanaTimeZoneConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown): boolean {
+    if (typeof value !== 'string' || value.trim().length === 0) {
+      return false;
+    }
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  defaultMessage(): string {
+    return 'timezone must be a valid IANA time zone identifier (e.g. "America/New_York")';
+  }
+}
 
 export class WebPushKeysDto {
   @ApiProperty({
@@ -94,4 +116,14 @@ export class CreatePushSubscriptionDto {
   @IsOptional()
   @IsIn(PUSH_PLATFORMS)
   platform?: PushPlatform;
+
+  @ApiPropertyOptional({
+    description:
+      'IANA time zone identifier used to evaluate quiet hours in the player’s local time.',
+    example: 'America/New_York',
+  })
+  @IsOptional()
+  @IsString()
+  @Validate(IsIanaTimeZoneConstraint)
+  timezone?: string;
 }
