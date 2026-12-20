@@ -375,8 +375,8 @@ describe('MockTokenService', () => {
      * Locks are acquired in the service's documented order (ascending user id)
      * so opposite player ordering cannot deadlock.
      */
-    const createSharedStore = (initial: Record<string, bigint>) => {
-      const balances = new Map<string, bigint>(
+    const createSharedStore = (initial: Record<string, string>) => {
+      const balances = new Map<string, string>(
         Object.entries(initial).map(([id, value]) => [id, value]),
       );
       const heldLocks = new Map<string, Promise<void>>();
@@ -467,9 +467,9 @@ describe('MockTokenService', () => {
         ]),
       ).resolves.toBeUndefined();
 
-      const outstandingStakes = STAKE * 4n;
-      const total = store.balances.get(PLAYER_A)! + store.balances.get(PLAYER_B)!;
-      expect(total + outstandingStakes).toBe(toStroops('200'));
+      const outstandingStakes = BigInt(STAKE) * 4n;
+      const total = BigInt(store.balances.get(PLAYER_A)!) + BigInt(store.balances.get(PLAYER_B)!);
+      expect(total + outstandingStakes).toBe(BigInt(toStroops('200')));
       expect(store.balances.get(PLAYER_A)).toBe(toStroops('80'));
       expect(store.balances.get(PLAYER_B)).toBe(toStroops('80'));
     });
