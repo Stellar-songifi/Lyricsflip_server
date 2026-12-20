@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import request from 'supertest';
 import { DataSource } from 'typeorm';
-import { createTestApp, closeTestApp } from '../support/test-app';
+import { createDbApp, closeDbApp } from './db-app';
 
 describe('Solo play (e2e, real Postgres)', () => {
   let app: INestApplication;
@@ -16,11 +16,11 @@ describe('Solo play (e2e, real Postgres)', () => {
   };
 
   beforeAll(async () => {
-    app = await createTestApp();
+    app = await createDbApp();
     dataSource = app.get(DataSource);
 
     const signup = await request(app.getHttpServer())
-      .post('/auth/signup')
+      .post('/api/v1/auth/signup')
       .send(credentials)
       .expect(201);
 
@@ -29,7 +29,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
     if (!accessToken) {
       const login = await request(app.getHttpServer())
-        .post('/auth/login')
+        .post('/api/v1/auth/login')
         .send({ email: credentials.email, password: credentials.password })
         .expect(200);
       accessToken = login.body.accessToken ?? login.body.access_token;
@@ -38,14 +38,14 @@ describe('Solo play (e2e, real Postgres)', () => {
   });
 
   afterAll(async () => {
-    await closeTestApp(app);
+    await closeDbApp(app);
   });
 
   const auth = () => ({ Authorization: `Bearer ${accessToken}` });
 
   it('returns a lyric for a solo round', async () => {
     const res = await request(app.getHttpServer())
-      .get('/game/lyric')
+      .get('/api/v1/game/lyric')
       .set(auth())
       .expect(200);
 
@@ -55,7 +55,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
   it('accepts a guess and awards XP', async () => {
     const lyric = await request(app.getHttpServer())
-      .get('/game/lyric')
+      .get('/api/v1/game/lyric')
       .set(auth())
       .expect(200);
 
@@ -64,7 +64,7 @@ describe('Solo play (e2e, real Postgres)', () => {
       lyric.body.answer ?? lyric.body.title ?? lyric.body.trackTitle ?? 'unknown';
 
     const guess = await request(app.getHttpServer())
-      .post('/game/guess')
+      .post('/api/v1/game/guess')
       .set(auth())
       .send({ roundId, guess: guessText })
       .expect(201);
@@ -82,7 +82,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
   it('records the round in history', async () => {
     const res = await request(app.getHttpServer())
-      .get('/game/history')
+      .get('/api/v1/game/history')
       .set(auth())
       .expect(200);
 
@@ -92,7 +92,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
   it('includes the player on the leaderboard', async () => {
     const res = await request(app.getHttpServer())
-      .get('/leaderboard')
+      .get('/api/v1/leaderboard')
       .set(auth())
       .expect(200);
 
@@ -104,7 +104,7 @@ describe('Solo play (e2e, real Postgres)', () => {
     const responses = await Promise.all(
       Array.from({ length: 5 }, () =>
         request(app.getHttpServer())
-          .get('/challenges/daily')
+          .get('/api/v1/challenges/daily')
           .set(auth())
           .expect(200),
       ),
@@ -150,7 +150,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
     const startRound = async () => {
       const lyric = await request(app.getHttpServer())
-        .get('/game/lyric')
+        .get('/api/v1/game/lyric')
         .set(auth())
         .expect(200);
 
@@ -160,7 +160,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
     const submitGuess = async (roundId: string, guess: string) => {
       const res = await request(app.getHttpServer())
-        .post('/game/guess')
+        .post('/api/v1/game/guess')
         .set(auth())
         .send({ roundId, guess })
         .expect(201);
@@ -193,7 +193,7 @@ describe('Solo play (e2e, real Postgres)', () => {
     });
   it('closes a solo round exactly once under simultaneous submissions', async () => {
     const lyric = await request(app.getHttpServer())
-      .get('/game/lyric')
+      .get('/api/v1/game/lyric')
       .set(auth())
       .expect(200);
 
@@ -204,11 +204,11 @@ describe('Solo play (e2e, real Postgres)', () => {
 
     const [first, second] = await Promise.all([
       request(app.getHttpServer())
-        .post('/game/guess')
+        .post('/api/v1/game/guess')
         .set(auth())
         .send({ roundId, guess: guessText }),
       request(app.getHttpServer())
-        .post('/game/guess')
+        .post('/api/v1/game/guess')
         .set(auth())
         .send({ roundId, guess: guessText }),
     ]);
@@ -226,7 +226,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
   it('leaves the round retryable when the referral insert fails', async () => {
     const lyric = await request(app.getHttpServer())
-      .get('/game/lyric')
+      .get('/api/v1/game/lyric')
       .set(auth())
       .expect(200);
 
@@ -261,7 +261,7 @@ describe('Solo play (e2e, real Postgres)', () => {
 
     try {
       const failed = await request(app.getHttpServer())
-        .post('/game/guess')
+        .post('/api/v1/game/guess')
         .set(auth())
         .send({ roundId, guess: guessText });
 
@@ -278,7 +278,7 @@ describe('Solo play (e2e, real Postgres)', () => {
     }
 
     const retry = await request(app.getHttpServer())
-      .post('/game/guess')
+      .post('/api/v1/game/guess')
       .set(auth())
       .send({ roundId, guess: guessText })
       .expect(201);
