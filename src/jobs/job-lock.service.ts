@@ -88,12 +88,25 @@ export class JobLockService {
         throw err;
       }
     } finally {
+      let connectionCleanupFailed = false;
+
       if (acquired) {
         try {
-          await queryRunner.query('SELECT pg_advisory_unlock($1::bigint)', [
-            key,
-          ]);
+          const unlockRows: Array<{ unlocked: boolean }> =
+            await queryRunner.query('SELECT pg_advisory_unlock($1::bigint)', [
+              key,
+            ]);
+          const unlocked = unlockRows?.[0]?.unlocked;
+          if (unlocked !== true) {
+            connectionCleanupFailed = true;
+            this.logger.error(
+              `Advisory unlock for job "${name}" did not succeed (result: ${String(
+                unlocked,
+              )}); discarding connection`,
+            );
+          }
         } catch (err) {
+          connectionCleanupFailed = true;
           this.logger.error(
             `Failed to release advisory lock for job "${name}": ${
               (err as Error)?.message ?? err
@@ -101,14 +114,30 @@ export class JobLockService {
           );
         }
       }
-      try {
-        await queryRunner.release();
-      } catch (err) {
-        this.logger.error(
-          `Failed to release query runner for job "${name}": ${
-            (err as Error)?.message ?? err
-          }`,
-        );
+
+      if (connectionCleanupFailed) {
+        // The session may still own the advisory lock. Never return this
+        // connection to the pool; destroy it so the lock is released when the
+        // backend session terminates.
+        try {
+          await queryRunner.destroy();
+        } catch (err) {
+          this.logger.error(
+            `Failed to destroy query runner for job "${name}": ${
+              (err as Error)?.message ?? err
+            }`,
+          );
+        }
+      } else {
+        try {
+          await queryRunner.release();
+        } catch (err) {
+          this.logger.error(
+            `Failed to release query runner for job "${name}": ${
+              (err as Error)?.message ?? err
+            }`,
+          );
+        }
       }
     }
   }

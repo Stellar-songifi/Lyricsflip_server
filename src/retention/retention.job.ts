@@ -10,6 +10,32 @@ const ARCHIVE_BATCH_SIZE = 5_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * Explicit, ordered column list shared by the source and archive tables.
+ * Keeping this list explicit (instead of SELECT *) makes the archive copy
+ * resilient to column additions and reordering in the live schema.
+ */
+const ARCHIVE_COLUMNS = [
+  'id',
+  'playerId',
+  'lyricId',
+  'gameSessionId',
+  'guessType',
+  'guessValue',
+  'isCorrect',
+  'pointsAwarded',
+  'xpChange',
+  'wagerAmount',
+  'createdAt',
+] as const;
+
+interface TableColumnInfo {
+  column_name: string;
+  data_type: string;
+  udt_name: string;
+  is_nullable: string;
+}
+
+/**
  * Enforces the personal-data retention periods in docs/DATA_ARCHIVING.md
  * that are not already enforced elsewhere:
  *
@@ -56,13 +82,81 @@ export class RetentionJob {
   }
 
   /**
+   * Verifies that game_history_archive can accept every column the archive
+   * copy writes. Throws before any row is moved when the archive is missing a
+   * source column or has an incompatible column type, so the scheduled job
+   * fails fast instead of corrupting data.
+   */
+  async verifyArchiveCompatibility(): Promise<void> {
+    const [sourceColumns, archiveColumns]: [TableColumnInfo[], TableColumnInfo[]] =
+      await Promise.all([
+        this.describeTable('game_history'),
+        this.describeTable('game_history_archive'),
+      ]);
+
+    if (sourceColumns.length === 0) {
+      throw new Error(
+        'Archive compatibility check failed: source table "game_history" has no columns',
+      );
+    }
+    if (archiveColumns.length === 0) {
+      throw new Error(
+        'Archive compatibility check failed: destination table "game_history_archive" has no columns',
+      );
+    }
+
+    const archiveByName = new Map(
+      archiveColumns.map((column) => [column.column_name, column]),
+    );
+
+    const problems: string[] = [];
+    for (const name of ARCHIVE_COLUMNS) {
+      const source = sourceColumns.find((column) => column.column_name === name);
+      if (!source) {
+        problems.push(`source column "${name}" is missing from game_history`);
+        continue;
+      }
+      const destination = archiveByName.get(name);
+      if (!destination) {
+        problems.push(`archive column "${name}" is missing from game_history_archive`);
+        continue;
+      }
+      if (destination.udt_name !== source.udt_name) {
+        problems.push(
+          `column "${name}" type mismatch: game_history is ${source.udt_name}, ` +
+            `game_history_archive is ${destination.udt_name}`,
+        );
+      }
+    }
+
+    if (problems.length > 0) {
+      throw new Error(
+        `Archive compatibility check failed for game_history_archive: ${problems.join('; ')}`,
+      );
+    }
+  }
+
+  private async describeTable(table: string): Promise<TableColumnInfo[]> {
+    return this.dataSource.query(
+      `SELECT column_name, data_type, udt_name, is_nullable
+         FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = $1
+        ORDER BY ordinal_position`,
+      [table],
+    );
+  }
+
+  /**
    * Moves old history to game_history_archive in batches. Each batch is one
    * statement (DELETE ... RETURNING feeding INSERT), so a row is never in
-   * both tables or in neither. The archive was created LIKE game_history,
-   * so the column lists match.
+   * both tables or in neither. Columns are listed explicitly so schema
+   * evolution (added or reordered columns) cannot break the copy.
    */
   async archiveGameHistory(): Promise<number> {
+    await this.verifyArchiveCompatibility();
+
     const cutoff = this.cutoff('GAME_HISTORY_RETENTION_DAYS', 730);
+    const columnList = ARCHIVE_COLUMNS.map((column) => `"${column}"`).join(', ');
     let total = 0;
 
     for (;;) {
@@ -74,9 +168,10 @@ export class RetentionJob {
                WHERE "createdAt" < $1
                LIMIT $2
             )
-           RETURNING *
+           RETURNING ${columnList}
          )
-         INSERT INTO "game_history_archive" SELECT * FROM moved
+         INSERT INTO "game_history_archive" (${columnList})
+         SELECT ${columnList} FROM moved
          RETURNING "id"`,
         [cutoff, ARCHIVE_BATCH_SIZE],
       );
