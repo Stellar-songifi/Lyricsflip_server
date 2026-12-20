@@ -227,6 +227,17 @@ describe('GameLogicService', () => {
       expect(result).toHaveLength(3);
       expect(new Set(result.map((r) => r.id)).size).toBe(3);
     });
+
+    it('uses the active lyrics list for both selected IDs and snippets', async () => {
+      activeLyrics = [lyrics[1], lyrics[2]];
+
+      const result = await service.getMultipleRandomLyrics(2);
+
+      expect(result).toEqual([
+        expect.objectContaining({ id: 2, lyricSnippet: 'Second lyric snippet' }),
+        expect.objectContaining({ id: 3, lyricSnippet: 'Third lyric snippet' }),
+      ]);
+    });
   });
 
   describe('frozen difficulty', () => {
